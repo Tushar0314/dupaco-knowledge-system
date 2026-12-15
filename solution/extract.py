@@ -140,6 +140,74 @@ def start_in(text: str) -> str | None:
     return parse_date(m.group(1)) if m else None
 
 
+def span_valid_on(text: str, day: str) -> bool:
+    """Whether dated claims *in this span* are in force on ``day``.
+
+    Undated text is valid. Effective/expiry dates only apply to the span that
+    states them, so an expired promo sentence does not wipe unrelated copy on
+    the same page.
+    """
+    if not text or not day:
+        return True
+    eff = effective_in(text) or start_in(text)
+    exp = expiry_in(text)
+    if eff and eff > day:
+        return False
+    if exp and exp < day:
+        return False
+    return True
+
+
+_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z“\"(])")
+
+
+def _is_validity_meta(sentence: str) -> bool:
+    """True when the sentence mainly states an effective/expiry window."""
+    if not (expiry_in(sentence) or effective_in(sentence) or start_in(sentence)):
+        return False
+    # strip date tokens so "Offer ended 2026-08-01" counts as short meta
+    stripped = re.sub(
+        r"\b(?:20\d{2}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/20\d{2}|"
+        r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}"
+        r"(?:st|nd|rd|th)?,?\s+20\d{2})\b",
+        " ",
+        sentence,
+        flags=re.I,
+    )
+    words = re.findall(r"[a-zA-Z]+", stripped)
+    return len(words) <= 8
+
+
+def live_text(text: str, day: str) -> str | None:
+    """Return ``text`` with expired / not-yet-effective offer bundles removed.
+
+    A trailing "offer ended …" / "starting …" sentence is bound to the content
+    sentence before it so validity is scoped to that offer, not the whole page.
+    Returns None when nothing in the span is live on ``day``.
+    """
+    if not text:
+        return None
+    if span_valid_on(text, day):
+        return text
+    sents = [s.strip() for s in _SENT_SPLIT.split(text) if s.strip()]
+    if len(sents) <= 1:
+        return None
+    bundles: list[str] = []
+    i = 0
+    while i < len(sents):
+        bundle = [sents[i]]
+        j = i + 1
+        while j < len(sents) and _is_validity_meta(sents[j]):
+            bundle.append(sents[j])
+            j += 1
+        bundles.append(" ".join(bundle))
+        i = j
+    kept = [b for b in bundles if span_valid_on(b, day)]
+    if not kept:
+        return None
+    return norm_space(" ".join(kept))
+
+
 # --------------------------------------------------------------------------
 # Markdown tables with captions
 # --------------------------------------------------------------------------

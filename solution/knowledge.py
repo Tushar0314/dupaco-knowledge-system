@@ -9,7 +9,7 @@ from urllib.parse import urlparse
 
 import answers_rates as rates
 from conflicts import build_conflicts
-from extract import extract_page_facts, make_page, normalize_url
+from extract import extract_page_facts, live_text, make_page, normalize_url
 from models import Answer, Fact, PageRec, Source
 from questions import Query, parse_question
 from resolve import pick, pick_statement, value_key
@@ -245,11 +245,16 @@ class TemporalKnowledge:
         area = _service_area(v)
         parts, srcs = [], []
         if hits:
-            h = hits[0]
-            page = v.pages[h.passage.page]
-            body = _section_after(page.markdown, h.passage.text) or h.passage.text
-            parts.append(body)
-            srcs.append(Source(url=page.url, snapshot_id=page.snapshot_id, quote=h.passage.text[:300]))
+            for h in hits:
+                live = live_text(h.passage.text, v.ref)
+                if not live:
+                    continue
+                page = v.pages[h.passage.page]
+                body = _section_after(page.markdown, h.passage.text) or live
+                live_body = live_text(body, v.ref) or live
+                parts.append(live_body)
+                srcs.append(Source(url=page.url, snapshot_id=page.snapshot_id, quote=live[:300]))
+                break
         if area:
             sent, page = area
             parts.append(sent)
@@ -364,13 +369,63 @@ class TemporalKnowledge:
                 best = p
         if best is None:
             return None
+        title = best.title.split("|")[0].strip()
+        # Content terms beyond the product name
         terms = [t for t in query_terms(q.stems) if t not in want]
-        paras = [strip_md(b) for b in re.split(r"\n\s*\n", best.markdown)
-                 if len(strip_md(b)) > 40 and not b.lstrip().startswith(("|", "!", "#"))]
-        scored = sorted(paras, key=lambda s: -sum(1 for t in terms if t in set(content_stems(s))))
-        detail = best_sentences(scored[0], terms) if scored else ""
-        text = f"Yes. Dupaco offers {best.title.split('|')[0].strip()}. {detail}".strip()
-        return self._make(text, extra_sources=[Source(best.url, best.snapshot_id, detail or best.title)])
+        paras = []
+        for b in re.split(r"\n\s*\n", best.markdown):
+            if b.lstrip().startswith(("|", "!", "#")):
+                continue
+            raw = strip_md(b)
+            if len(raw) <= 40:
+                continue
+            live = live_text(raw, v.ref)
+            if live:
+                paras.append(live)
+
+        def coverage(s: str) -> int:
+            st = set(content_stems(s))
+            return sum(1 for t in terms if t in st)
+
+        # Specific property / amount / condition / procedure: title match is not enough
+        if _asks_specific_property(q):
+            if terms:
+                need = len(terms) if len(terms) <= 2 else max(2, (len(terms) + 1) // 2)
+                scored = [p for p in paras if coverage(p) >= need]
+            else:
+                # Quantity ask whose stems overlapped the product name — need a numeric passage
+                scored = [p for p in paras if re.search(r"\d", p)] if q.quantity else []
+            if q.quantity:
+                scored = [p for p in scored if re.search(r"\d", p)]
+            scored.sort(key=lambda s: (-coverage(s), -len(s)))
+            if not scored:
+                return None  # fall through to retrieval / refusal
+            detail = best_sentences(scored[0], terms)
+            return self._make(
+                detail,
+                extra_sources=[Source(best.url, best.snapshot_id, detail)],
+            )
+
+        # Availability / open description: prefer on-topic paragraphs, don't invent details
+        if terms and paras:
+            ranked = sorted(paras, key=lambda s: (-coverage(s), -len(s)))
+            detail = best_sentences(ranked[0], terms) if coverage(ranked[0]) > 0 else best_sentences(paras[0], [])
+        elif paras:
+            detail = best_sentences(paras[0], [])
+        else:
+            detail = ""
+        if _asks_product_availability(q):
+            text = f"Yes. Dupaco offers {title}."
+            if detail:
+                text = f"{text} {detail}"
+        elif detail:
+            text = detail
+        else:
+            text = f"Dupaco publishes information about {title}."
+        return self._make(
+            text,
+            extra_sources=[Source(best.url, best.snapshot_id, detail or title)],
+        )
 
     def _retrieve(self, q: Query, v: View, min_authority: int = 0, need_money: bool = False):
         terms = query_terms(q.stems)
@@ -381,35 +436,48 @@ class TemporalKnowledge:
             # articles quoting industry statistics
             min_authority = max(min_authority, 3)
         hits = search(v.index, v.pages, terms, len(v.pages))[:300]
-        ok = [h for h in hits if passes_strict(h, terms, q.quantity)
-              and v.pages[h.passage.page].authority >= min_authority
-              and (not need_money or re.search(r"\$\s?\d", h.passage.text))]
+        # Attach temporally live text; expired / not-yet-effective offers are dropped
+        live_hits: list[tuple] = []
+        for h in hits:
+            if not passes_strict(h, terms, q.quantity):
+                continue
+            page = v.pages[h.passage.page]
+            if page.authority < min_authority:
+                continue
+            live = live_text(h.passage.text, v.ref)
+            if not live:
+                continue
+            if need_money and not re.search(r"\$\s?\d", live):
+                continue
+            live_hits.append((h, live))
         # page-specific text on a page about the topic beats repeated boilerplate;
         # otherwise boilerplate (e.g. the "About Dupaco" footer) competes normally
-        on_topic = [h for h in ok if not v.index.is_boilerplate(h.passage)
+        on_topic = [(h, live) for h, live in live_hits
+                    if not v.index.is_boilerplate(h.passage)
                     and any(t in h.passage.ctx for t in terms)]
-        ok = on_topic or ok
+        ok = on_topic or live_hits
         if not ok:
             return None
-        def rank(h):
+        def rank(item):
+            h, _ = item
             page = v.pages[h.passage.page]
             return (round(h.coverage, 2), page.authority >= 3, page.published or "", page.authority, h.score)
         ok.sort(key=rank, reverse=True)
-        h = ok[0]
+        h, live = ok[0]
         page = v.pages[h.passage.page]
-        text = best_sentences(h.passage.text, terms)
+        text = best_sentences(live, terms)
         sources = [Source(page.url, page.snapshot_id, text)]
         if q.quantity:
             # a recurring release (same headline, different dates) is a time series:
             # report the earlier figure with its date instead of silently picking one
             title = set(content_stems(page.title))
-            for o in ok[1:]:
+            for o, olive in ok[1:]:
                 op = v.pages[o.passage.page]
                 ot = set(content_stems(op.title))
                 if (op.url != page.url and op.published and op.published != page.published
                         and title and len(title & ot) / len(title | ot) >= 0.8
                         and round(o.coverage, 2) == round(h.coverage, 2)):
-                    earlier = best_sentences(o.passage.text, terms)
+                    earlier = best_sentences(olive, terms)
                     if earlier != text:
                         text = (f"Most recent release ({_human_date(page.published)}): {text} "
                                 f"Earlier release ({_human_date(op.published)}): {earlier}")
@@ -441,6 +509,33 @@ class TemporalKnowledge:
 
 
 # ---------------------------------------------------------------------- utilities
+
+def _asks_specific_property(q: Query) -> bool:
+    """True when the member asks for a concrete property, amount, condition, or process.
+
+    Product identification alone must not answer these; a supporting passage is required.
+    Open availability / description questions return False so a product page can still help.
+    """
+    if q.quantity or q.procedural:
+        return True
+    return bool(re.search(
+        r"\b(?:bonus|promotion|promo|reward|limit|maximum|minimum|cap|ceiling|"
+        r"origination|documents?|requirements?|"
+        r"how (?:much|many|long)|what(?:'s| is) the (?:max|min|limit|amount|rate|apr|apy|fee|bonus))\b",
+        q.text,
+        re.I,
+    ))
+
+
+def _asks_product_availability(q: Query) -> bool:
+    """True for questions that ask whether Dupaco offers a product at all."""
+    return bool(re.search(
+        r"\b(?:do you offer|does (?:\w+\s+){0,2}offer|do you have|does (?:\w+\s+){0,2}have|"
+        r"are there|is there(?:\s+a|\s+an)?|can i (?:get|open|apply for)\b)",
+        q.text,
+        re.I,
+    ))
+
 
 def _cap_sources(sources: list[Source], corroborating: list[Source] = ()) -> list[Source]:
     """Every primary quote up to the cap, then one quote from each other page that

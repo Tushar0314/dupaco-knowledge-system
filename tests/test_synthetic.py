@@ -6,6 +6,7 @@ expiry / refusal logic is wrong — not that a public-eval fixture changed.
 """
 from __future__ import annotations
 
+import re
 import unittest
 
 from helpers import assert_grounded, assert_refusal, build, numbers, snapshot
@@ -301,6 +302,244 @@ class RefusalAndGrounding(unittest.TestCase):
         b = ks.answer(q)
         self.assertEqual(a.text, b.text)
         self.assertEqual(numbers(a.text), numbers(b.text))
+
+
+class PassageExpiry(unittest.TestCase):
+    """Expired / not-yet-effective offers must not leak through raw-text paths."""
+
+    EXPIRED_BONUS = """# Student Loans
+
+Get a $500 bonus with a student loan. Offer ended 2026-08-01.
+
+Our student loans offer flexible repayment options for tuition and fees.
+"""
+
+    LIVE_BONUS = """# Student Loans
+
+Get a $500 bonus with a student loan. Offer ended 2026-12-31.
+
+Our student loans offer flexible repayment options for tuition and fees.
+"""
+
+    FUTURE_BONUS = """# Student Loans
+
+Starting 2026-10-15: Get a $200 bonus with a student loan.
+
+Our student loans offer flexible repayment options for tuition and fees.
+"""
+
+    def test_expired_offer_not_presented_as_current(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.EXPIRED_BONUS),
+        }))
+        a = ks.answer("Can I get a bonus with a student loan?")
+        self.assertFalse(a.confident and "500" in a.text,
+                         f"expired bonus presented as current: {a.text}")
+        self.assertFalse(a.confident and re.search(r"\byes\b", a.text, re.I)
+                         and "bonus" in a.text.lower(),
+                         f"confident yes on expired offer: {a.text}")
+
+    def test_historical_as_of_keeps_then_valid_offer(self):
+        ks = build(snapshot("03", "2026-07-15", {
+            "/personal/loans/student-loans": ("Student Loans", self.EXPIRED_BONUS),
+        }))
+        a = ks.answer("Can I get a bonus with a student loan?", as_of="2026-07-15")
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("500", a.text)
+        assert_grounded(self, ks, a)
+
+    def test_future_effective_offer_hidden_until_start(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.FUTURE_BONUS),
+        }))
+        a = ks.answer("Can I get a bonus with a student loan?")
+        self.assertFalse(a.confident and "200" in a.text,
+                         f"future bonus presented early: {a.text}")
+
+        b = ks.answer("Can I get a bonus with a student loan?", as_of="2026-10-20")
+        self.assertTrue(b.confident, b.text)
+        self.assertIn("200", b.text)
+
+    def test_expiry_between_crawls_uses_ref_date(self):
+        july = snapshot("03", "2026-07-15", {
+            "/personal/loans/student-loans": ("Student Loans", self.EXPIRED_BONUS),
+        })
+        sep = snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.EXPIRED_BONUS),
+        })
+        ks = build(july, sep)
+        cur = ks.answer("Can I get a bonus with a student loan?")
+        self.assertFalse(cur.confident and "500" in cur.text, cur.text)
+        hist = ks.answer("Can I get a bonus with a student loan?", as_of="2026-07-15")
+        self.assertTrue(hist.confident, hist.text)
+        self.assertIn("500", hist.text)
+
+    def test_unrelated_valid_section_still_usable(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.EXPIRED_BONUS),
+        }))
+        a = ks.answer("What repayment options do student loans have?")
+        self.assertTrue(a.confident, a.text)
+        self.assertRegex(a.text.lower(), r"flexible|repay|tuition")
+        self.assertNotIn("500", a.text)
+        assert_grounded(self, ks, a)
+
+    def test_live_offer_still_answers(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.LIVE_BONUS),
+        }))
+        a = ks.answer("Can I get a bonus with a student loan?")
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("500", a.text)
+
+
+class ProductEvidence(unittest.TestCase):
+    """Product-page title match is not enough for specific property questions."""
+
+    THIN = """# Student Loans
+
+Our student loans offer flexible repayment options. Contact us to learn more.
+"""
+
+    WITH_MAX = """# Student Loans
+
+Our student loans offer flexible repayment options.
+
+The maximum amount you can borrow with a student loan is $50,000.
+"""
+
+    def test_unsupported_maximum_refuses(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.THIN),
+        }))
+        q = "What is the maximum amount I can borrow with a student loan?"
+        a = ks.answer(q)
+        assert_refusal(self, a, q)
+        self.assertNotRegex(a.text, r"(?i)\byes\b")
+
+    def test_supported_maximum_answers(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.WITH_MAX),
+        }))
+        a = ks.answer("What is the maximum amount I can borrow with a student loan?")
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("50,000", a.text.replace("50000", "50,000"))
+        self.assertTrue("50000" in numbers(a.text) or "50" in a.text)
+        assert_grounded(self, ks, a)
+
+    def test_maximum_value_is_evidence_driven(self):
+        md = self.WITH_MAX.replace("$50,000", "$77,000")
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", md),
+        }))
+        a = ks.answer("What is the maximum amount I can borrow with a student loan?")
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("77,000", a.text.replace("77000", "77,000"))
+        self.assertNotIn("50,000", a.text)
+        self.assertNotIn("50000", "".join(ch for ch in a.text if ch.isdigit() or ch == ","))
+
+    def test_product_availability_still_yes(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.THIN),
+        }))
+        a = ks.answer("Do you offer student loans?")
+        self.assertTrue(a.confident, a.text)
+        self.assertRegex(a.text, r"(?i)\byes\b")
+        self.assertRegex(a.text, r"(?i)student loan")
+
+    def test_descriptive_flexibility_question(self):
+        """Availability + description must still surface the product (public dup-101 shape)."""
+        md = """# Student Loans
+
+Whether you need to fill the funding gap for college or simplify repayment after
+graduation, we have flexible options to help you succeed. No origination fees.
+"""
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", md),
+        }))
+        a = ks.answer(
+            "I'm a student going to a new university - do you have any loan options with flexibility?"
+        )
+        self.assertTrue(a.confident, a.text)
+        self.assertRegex(a.text, r"(?i)student loan")
+        self.assertRegex(a.text.lower(), r"flexib")
+        assert_grounded(self, ks, a)
+
+
+class NonJumboAndMetricNegation(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.ks = build(snapshot("s1", "2026-09-28", {
+            "/rates": ("Rates", RATES_MD),
+        }))
+
+    def test_non_jumbo_selects_standard_apy(self):
+        a = self.ks.answer("What is the APY on the 17-month non-jumbo special certificate?")
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("4.10", a.text)
+        self.assertNotIn("4.20", a.text)
+
+    def test_non_jumbo_space_and_standard_aliases(self):
+        for q in (
+            "What is the APY on the 17-month non jumbo special certificate?",
+            "What is the APY on the 17-month standard special certificate?",
+            "What is the APY on the 17-month not jumbo special certificate?",
+        ):
+            a = self.ks.answer(q)
+            self.assertIn("4.10", a.text, q)
+            self.assertNotIn("4.20", a.text, q)
+
+    def test_affirmative_jumbo_preserved(self):
+        a = self.ks.answer("What is the APY on the 17-month jumbo special certificate?")
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("4.20", a.text)
+        self.assertNotIn("4.10", a.text)
+
+    def test_ambiguous_jumbo_vs_standard_clarifies(self):
+        a = self.ks.answer("What is the APY on the 17-month jumbo or standard special certificate?")
+        self.assertFalse(a.confident and "4.20" in a.text and "4.10" not in a.text,
+                         f"arbitrarily picked jumbo: {a.text}")
+        # Either clarifies, or reports both / asks — must not silently pick one tier
+        if a.confident:
+            self.assertTrue(
+                ("4.10" in a.text and "4.20" in a.text)
+                or re.search(r"standard|jumbo|which|clarify|tier", a.text, re.I),
+                a.text,
+            )
+
+    def test_dividend_not_apy(self):
+        a = self.ks.answer(
+            "What is the dividend rate, not APY, on the 17-month jumbo certificate?"
+        )
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("4.15", a.text)
+        self.assertNotIn("4.20", a.text)
+
+    def test_apy_not_dividend(self):
+        a = self.ks.answer(
+            "What is the APY, not dividend rate, on the 17-month jumbo certificate?"
+        )
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("4.20", a.text)
+        self.assertNotIn("4.15", a.text)
+
+    def test_both_metrics_still_together(self):
+        a = self.ks.answer(
+            "What are the dividend rate and APY on the 17-month jumbo special certificate?"
+        )
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("4.15", a.text)
+        self.assertIn("4.20", a.text)
+
+    def test_negated_metric_values_are_evidence_driven(self):
+        md = RATES_MD.replace("4.15%", "8.01%").replace("4.20%", "8.08%")
+        ks = build(snapshot("alt", "2026-09-28", {"/rates": ("Rates", md)}))
+        a = ks.answer(
+            "What is the dividend rate, not APY, on the 17-month jumbo certificate?"
+        )
+        self.assertIn("8.01", a.text)
+        self.assertNotIn("8.08", a.text)
+        self.assertNotIn("4.15", a.text)
 
 
 if __name__ == "__main__":

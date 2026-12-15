@@ -203,13 +203,16 @@ def _describe_request(q: Query, name: str) -> str:
 
 
 def choose_metrics(q: Query, fs: list[Fact]) -> tuple[list[Fact], str | None]:
+    exclude = set(getattr(q, "exclude_metrics", None) or ())
+    if exclude:
+        fs = [f for f in fs if f.metric not in exclude]
     available = {f.metric for f in fs}
     note = None
-    wanted = set(q.metrics)
+    wanted = set(q.metrics) - exclude
     if not wanted and q.generic_interest:
         if any(f.product in DEPOSIT_PRODUCTS for f in fs):
-            wanted = {"dividend_rate", "apy"}
-        elif "interest_rate" in available:
+            wanted = {"dividend_rate", "apy"} - exclude
+        elif "interest_rate" in available and "interest_rate" not in exclude:
             wanted = {"interest_rate"}
     if wanted:
         hit = [f for f in fs if f.metric in wanted]

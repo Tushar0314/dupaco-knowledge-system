@@ -48,13 +48,34 @@ Expired promotions remain in the store for conflict analysis but are ineligible
 for answers on dates after their expiry — even if the page was still present in
 the crawl. If every candidate for a request is expired, the system refuses.
 
+The same effective / expiry rules apply to **raw retrieved passages** and
+product-page paragraphs, not only structured facts. Validity dates are scoped
+to the offer or section that states them, so an expired promo does not wipe
+unrelated live copy on the same page. Historical `as_of` dates still surface an
+offer when it was in force.
+
+## Qualifiers and metrics
+
+Negative qualifiers are parsed before positive keyword matches: `non-jumbo`,
+`non jumbo`, `not jumbo`, and `standard` / `regular` select the non-jumbo tier;
+bare `jumbo` still selects jumbo. Mentions of both jumbo and standard leave the
+tier unspecified so the answer can clarify instead of guessing.
+
+Requested metrics can be excluded with phrasing like “dividend rate, not APY”
+or “APY, not dividend rate.” Explicit requests for both metrics still return
+both.
+
 ## Refusal and citations
 
-Keyword overlap alone is not treated as evidence. Retrieval requires content
-coverage of the question’s terms; quantity questions require Dupaco-authored
-pages. Confident answers always include sources. Citations are pages that
-actually appear in the selected snapshot and whose quotes are verbatim excerpts.
-Canonical marketing URLs are not injected unless that page was used as evidence.
+Keyword overlap alone is not treated as evidence. Finding a product page by
+title is not enough to answer a specific property, amount, condition, or
+procedure question — the passage must support that ask. Product-availability
+questions (“Do you offer …?”) may still confirm the product exists. Retrieval
+requires content coverage of the question’s terms; quantity questions require
+Dupaco-authored pages. Confident answers always include sources. Citations are
+pages that actually appear in the selected snapshot and whose quotes are
+verbatim excerpts. Canonical marketing URLs are not injected unless that page
+was used as evidence.
 
 ## Conflicts
 

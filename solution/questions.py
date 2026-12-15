@@ -97,6 +97,7 @@ class Query:
     product: Optional[str] = None
     family: Optional[str] = None
     metrics: set = field(default_factory=set)
+    exclude_metrics: set = field(default_factory=set)
     generic_interest: bool = False
     term_months: Optional[int] = None
     jumbo: Optional[bool] = None
@@ -189,6 +190,50 @@ def detect_q_product(t: str) -> Optional[str]:
     return None
 
 
+# Metric names as they appear when a member says "not APY" / "not the dividend rate"
+_METRIC_EXCLUDE_PATTERNS: list[tuple[str, str]] = [
+    ("apy", r"(?:the\s+)?(?:apys?\b|annual percentage yield|\byield\b)"),
+    ("dividend_rate", r"(?:the\s+)?(?:dividend(?:\s+rates?)?)"),
+    ("apr", r"(?:the\s+)?(?:aprs?\b|annual percentage rate)"),
+    ("intro_apr", r"(?:the\s+)?(?:intro(?:ductory)?(?:\s+apr)?)"),
+    ("interest_rate", r"(?:the\s+)?(?:interest(?:\s+rates?)?)"),
+]
+_METRIC_NEGATION = (
+    r"(?:not|excluding|except(?:\s+for)?|rather\s+than|instead\s+of|"
+    r"as\s+opposed\s+to|other\s+than)\s+"
+)
+
+
+def _apply_metric_exclusions(q: Query, t: str) -> None:
+    """Drop metrics the member explicitly ruled out ("dividend rate, not APY")."""
+    for metric, pat in _METRIC_EXCLUDE_PATTERNS:
+        if re.search(_METRIC_NEGATION + pat, t, re.I):
+            q.exclude_metrics.add(metric)
+            q.metrics.discard(metric)
+
+
+def _apply_jumbo_qualifier(q: Query, t: str) -> None:
+    """Parse jumbo / non-jumbo before bare ``jumbo`` (which matches inside ``non-jumbo``)."""
+    neg = bool(re.search(r"\bnon[- ]?jumbo\b|\bnot\s+jumbo\b", t))
+    std = bool(re.search(r"\bstandard\b|\bregular\b", t)) and (
+        q.product == "certificate" or bool(re.search(r"certificate|\bcd\b", t))
+    )
+    # Bare jumbo: word boundary, but not the jumbo inside non-jumbo / non jumbo
+    pos = bool(re.search(r"(?<!non-)(?<!non )(?<!not )\bjumbo\b", t))
+    if neg and pos and not std:
+        # "non-jumbo" alone still has pos=False thanks to lookbehind; if both true, ambiguous
+        q.jumbo = None
+    elif neg:
+        q.jumbo = False
+    elif pos and std:
+        # "jumbo or standard" / "jumbo vs regular" — ask rather than pick a tier
+        q.jumbo = None
+    elif pos:
+        q.jumbo = True
+    elif std:
+        q.jumbo = False
+
+
 def parse_question(question: str) -> Query:
     raw = question or ""
     hint, stripped = _as_of_hint(raw)
@@ -201,7 +246,7 @@ def parse_question(question: str) -> Query:
     q.self_service = bool(SELF_SERVICE_RE.search(t))
     q.list_request = bool(re.search(r"\b(?:what|which) (?:\w+ ){0,3}(?:do you|does dupaco) (?:offer|have)|\blist\b|\ball\b|\bevery\b|\beach\b|\btypes of\b|\boptions\b", t))
 
-    # ---- metrics
+    # ---- metrics (positive mentions, then exclusions like "not APY")
     if re.search(r"\bapys?\b|annual percentage yield|\byield\b", t):
         q.metrics.add("apy")
     if re.search(r"dividend", t):
@@ -211,6 +256,7 @@ def parse_question(question: str) -> Query:
     if re.search(r"\bintro(?:ductory)?\b|balance[- ]transfer", t):
         q.metrics.add("intro_apr")
     q.generic_interest = bool(re.search(r"interest rate|\binterest\b", t))
+    _apply_metric_exclusions(q, t)
 
     # ---- product / family
     q.product = detect_q_product(t)
@@ -237,10 +283,8 @@ def parse_question(question: str) -> Query:
     if q.wrapper and q.product is None and q.family is None:
         q.product = "certificate" if re.search(r"\d+\s*-?\s*month|certificate|\bcd\b|special", t) else "ira_savings"
 
-    if re.search(r"\bjumbo\b", t):
-        q.jumbo = True
-    elif re.search(r"non[- ]?jumbo|\bstandard\b|\bregular\b", t) and q.product == "certificate":
-        q.jumbo = False
+    # Negative jumbo qualifiers before positive "jumbo" (which also matches inside "non-jumbo")
+    _apply_jumbo_qualifier(q, t)
     if re.search(r"\bspecial\b|promo", t) and q.product == "certificate":
         q.special = True
 
