@@ -1,741 +1,885 @@
-"""Extract structured facts from snapshot markdown pages."""
+"""Turn snapshot pages into structured facts with explicit qualifiers.
+
+Everything here is derived from the page text: no product values, dates or
+addresses are hard-coded. Each fact keeps the verbatim line it came from so
+answers can cite it.
+"""
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 from urllib.parse import urlparse
 
-from models import Fact
+from models import Fact, PageRec, Qual
+from textutil import (
+    LONG_DATE_RE,
+    PCT_RE,
+    money_value,
+    norm_space,
+    parse_date,
+    strip_md,
+)
 
-SEP_RE = re.compile(r"\s*\|\s*")
-PCT_RE = re.compile(r"(\d+(?:\.\d+)?)\s*%")
-MONEY_RE = re.compile(r"\$\s*([\d,]+(?:\.\d+)?)")
-MONTH_TERM_RE = re.compile(r"(\d+)\s*[- ]?\s*month", re.I)
-YEAR_TERM_RE = re.compile(r"(\d+)\s*[- ]?\s*year", re.I)
-ENDED_RE = re.compile(r"(?:offer\s+)?ended\s+(\d{4}-\d{2}-\d{2})", re.I)
-EFFECTIVE_RE = re.compile(r"effective\s+as\s+of\s+(\d{1,2}/\d{1,2}/\d{4}|\d{4}-\d{2}-\d{2})", re.I)
-PROSE_CD_RE = re.compile(
-    r"(\d+)\s*[- ]?\s*month\s+(?:fixed\s+)?(?:jumbo\s+)?(?:certificate|cd|share certificate)[^\n%]{0,80}?APY[:\s]+(\d+(?:\.\d+)?)\s*%",
-    re.I,
-)
-PROSE_CD_RE2 = re.compile(
-    r"(\d+)\s*[- ]?\s*month\s+certificate\s+APY:\s*(\d+(?:\.\d+)?)\s*%",
-    re.I,
-)
-FEE_RE = re.compile(
-    r"lost\s+debit\s+card[^\n$]{0,80}\$\s*(\d+(?:\.\d+)?)",
-    re.I,
-)
-BRANCH_COUNT_RE = re.compile(r"(\d+)\s+branch\s+office\s+locations", re.I)
-BRANCH_COUNT_RE2 = re.compile(r"operates\s+(\d+)\s+branches", re.I)
-ROUTING_RE = re.compile(r"\b(273974581)\b")
-PHONE_RE = re.compile(r"\b(800[-.]?373[-.]?7600)\b")
-HOMESTART_RE = re.compile(r"Home\$tart.{0,200}?\$\s*(15,000|15000)", re.I | re.S)
-FORBES_FIFTH_RE = re.compile(r"fifth time Forbes recognized|Forbes.{0,80}fifth time", re.I | re.S)
-HYVEE_RE = re.compile(r"Hy-Vee[^\n]{0,80}close[^\n]{0,40}(March 31, 2026)", re.I)
-HYVEE_RE2 = re.compile(r"(March 31, 2026)[^\n]{0,80}Hy-Vee", re.I)
-VTO_RE = re.compile(r"(294)\s+Dupaco employees", re.I)
-APPLE_RE = re.compile(r"Apple Pay", re.I)
-GOOGLE_RE = re.compile(r"Google Pay", re.I)
-SAMSUNG_RE = re.compile(r"Samsung Pay", re.I)
-GALENA_RE = re.compile(
-    r"(11375\s+Oldenburg(?:\s+(?:Ln|Lane|Ln\.))?[^\n]{0,40}61036)",
-    re.I,
-)
-IOWA_RE = re.compile(r"\bIowa\b")
-ILLINOIS_RE = re.compile(r"\bIllinois\b")
-WISCONSIN_RE = re.compile(r"\bWisconsin\b")
-LIVE_WORK_RE = re.compile(r"live or work", re.I)
-STUDENT_FLEX_RE = re.compile(r"flexible repayment|student loan", re.I)
-ORIGINATION_RE = re.compile(r"\$0 origination|no origination", re.I)
-KEYWEST_RE = re.compile(r"Key West", re.I)
-SYCAMORE_RE = re.compile(r"Sycamore", re.I)
-HOURS_BLOCK_RE = re.compile(
-    r"(Monday[-–]Thursday:\s*8:30\s*a\.?m\.?\s*[-–]\s*5\s*p\.?m\.?."
-    r"{0,120}Saturday:\s*8:30\s*a\.?m\.?\s*[-–]\s*12:30\s*p\.?m\.?)",
-    re.I | re.S,
-)
-DRIVEUP_RE = re.compile(
-    r"Drive-up.{0,40}Monday[-–]Friday:\s*8\s*a\.?m\.?\s*[-–]\s*6\s*p\.?m\.?",
-    re.I | re.S,
-)
-NINE_FIVE_RE = re.compile(r"Monday[-–]Friday:\s*9\s*a\.?m\.?\s*[-–]\s*5\s*p\.?m\.?", re.I)
-NOON_SAT_RE = re.compile(r"Saturday:\s*9\s*a\.?m\.?\s*[-–]\s*noon", re.I)
+# --------------------------------------------------------------------------
+# Page classification and authority
+# --------------------------------------------------------------------------
+
+OFFICIAL_SECTIONS = {
+    "personal", "business", "about", "connect", "online-and-mobile-banking", "contact",
+    "careers", "insurance", "wealth", "disclosures", "mobile", "rates", "business-rates",
+}
+DOC_EXT = (".pdf", ".xls", ".xlsx", ".doc", ".docx", ".csv")
+
+# Higher wins. Official product / rate pages are what the credit union maintains
+# as the source of truth; marketing landing pages, learning articles, press
+# releases and blogs repeat numbers that go stale; calculators show sample inputs.
+AUTHORITY = {
+    "official": 8,
+    "home": 7,
+    "landing": 4,
+    "newsroom": 4,
+    "learn": 3,
+    "other": 3,
+    "blog": 2,
+    "document": 2,
+    "archive": 1,
+    "calculator": 1,
+}
 
 
 def normalize_url(url: str) -> str:
     p = urlparse(url if "://" in url else "https://" + url)
-    host = p.netloc.lower().removeprefix("www.")
-    path = p.path.rstrip("/").lower()
-    return host + path
+    host = p.netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return host + p.path.rstrip("/").lower()
 
 
-def page_authority(url: str, title: str = "") -> int:
-    u = (url or "").lower()
-    t = (title or "").lower()
-    if re.search(r"/20(18|19|20|21|22|23|24)/", u):
-        return 1
-    if "/learn/blog" in u or "/learn/blog/" in u:
-        return 1
-    if "/hubfs/" in u or u.endswith(".pdf"):
-        return 2
-    if "/newsroom/" in u:
-        return 5
-    if any(
-        s in u
-        for s in (
-            "/personal/savings-account",
-            "/personal/loans/auto",
-            "/personal/loans/home-loans",
-            "/personal/loans/personal-loans",
-            "/personal/credit-cards",
-            "/personal/checking",
-            "/personal/loans/student",
-            "/business/credit-cards",
-            "/business/rates",
-            "/business/checking",
-            "/checking",
-            "/rates",
-            "/contact",
-            "/about/join",
-        )
-    ):
-        return 9
-    if "/personal/" in u or "/business/" in u or "/about/" in u:
-        return 7
-    if "/connect/" in u or "mobile-banking" in u or "mobile-payments" in u:
-        return 7
-    if "/business/cash-management" in u:
-        return 9
-    path = urlparse(u if "://" in u else "https://" + u).path.rstrip("/")
-    if path in ("", "/"):
-        return 8
-    if "rate" in t:
-        return 6
-    return 3
+def classify_page(url: str, title: str = "") -> tuple[str, int]:
+    p = urlparse(url if "://" in (url or "") else "https://" + (url or ""))
+    path = p.path.lower().rstrip("/")
+    segs = [s for s in path.split("/") if s]
+    if "/hubfs/" in path + "/" or path.endswith(DOC_EXT):
+        kind = "document"
+    elif segs and segs[0] == "calculators":
+        kind = "calculator"
+    elif re.search(r"/(19|20)\d{2}/", path + "/") and "newsroom" not in segs:
+        kind = "archive"
+    elif "blog" in segs:
+        kind = "blog"
+    elif segs and segs[0] == "newsroom":
+        kind = "newsroom"
+    elif (segs and segs[0] == "learn") or "resources" in segs:
+        kind = "learn"
+    elif not segs:
+        kind = "home"
+    elif segs[0] in OFFICIAL_SECTIONS:
+        kind = "official"
+    elif len(segs) == 1:
+        kind = "landing"
+    else:
+        kind = "other"
+    return kind, AUTHORITY[kind]
 
 
-def _cells(line: str) -> list[str]:
-    line = line.strip()
-    if line.startswith("|"):
-        line = line[1:]
-    if line.endswith("|"):
-        line = line[:-1]
-    return [c.strip() for c in line.split("|")]
-
-
-def parse_tables(md: str) -> list[tuple[list[str], list[list[str]]]]:
-    tables = []
-    lines = md.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if (
-            line.strip().startswith("|")
-            and i + 1 < len(lines)
-            and re.match(r"^\s*\|[\s:|-]+\|\s*$", lines[i + 1])
-        ):
-            header = _cells(line)
-            rows = []
-            i += 2
-            while i < len(lines) and lines[i].strip().startswith("|"):
-                row = _cells(lines[i])
-                if row and not all(re.fullmatch(r":?-{3,}:?", c) for c in row):
-                    rows.append(row)
-                i += 1
-            tables.append((header, rows))
-        else:
-            i += 1
-    return tables
-
-
-def _hdr(header: list[str]) -> str:
-    return " | ".join(h.lower() for h in header)
-
-
-def _pct(text: str) -> str | None:
-    m = PCT_RE.search(text or "")
-    return f"{m.group(1)}%" if m else None
-
-
-def _clean_pct(text: str) -> str | None:
-    m = PCT_RE.search(text or "")
-    if not m:
+def published_date(kind: str, markdown: str) -> str | None:
+    if kind not in ("newsroom", "blog", "learn", "archive", "document"):
         return None
-    return f"{float(m.group(1)):.2f}%".replace(".00%", ".00%").rstrip("0").rstrip(".") + (
-        "%" if "." in f"{float(m.group(1)):.4f}" else "%"
+    head = (markdown or "")[:1500]
+    m = LONG_DATE_RE.search(head)
+    return parse_date(m.group(0)) if m else None
+
+
+def make_page(url, title, markdown, snapshot_id, taken_on, fetched_at) -> PageRec:
+    kind, auth = classify_page(url, title)
+    return PageRec(
+        url=url, title=title or "", markdown=markdown or "", snapshot_id=snapshot_id,
+        taken_on=taken_on, fetched_at=fetched_at or taken_on, authority=auth, kind=kind,
+        published=published_date(kind, markdown),
     )
 
 
-def norm_pct(text: str) -> str | None:
-    m = PCT_RE.search(text or "")
+# --------------------------------------------------------------------------
+# Validity windows (effective / expiry)
+# --------------------------------------------------------------------------
+
+DATE_PAT = (
+    r"(\d{4}-\d{2}-\d{2}|\d{1,2}/\d{1,2}/\d{4}|"
+    r"(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+\d{1,2}(?:st|nd|rd|th)?,?\s+\d{4})"
+)
+EFFECTIVE_RE = re.compile(r"\beffective(?:\s+as\s+of|\s+on|\s+starting)?\s*:?\s*" + DATE_PAT, re.I)
+EXPIRY_RE = re.compile(
+    r"\b(?:offer|promotion|promo|special|rate|sale)?\s*"
+    r"(?:ended|ends|expired|expires|expiring|valid\s+(?:through|thru|until)|good\s+(?:through|thru|until)|"
+    r"available\s+(?:through|thru|until)|must\s+be\s+opened\s+by|through|thru|until)\s+(?:on\s+)?" + DATE_PAT,
+    re.I,
+)
+START_RE = re.compile(r"\b(?:starting|beginning|begins|starts|available\s+from)\s+(?:on\s+)?" + DATE_PAT, re.I)
+
+
+def effective_in(text: str) -> str | None:
+    m = EFFECTIVE_RE.search(text or "")
+    return parse_date(m.group(1)) if m else None
+
+
+def expiry_in(text: str) -> str | None:
+    """Expiry date stated in text. Only promotional wording counts as expiry."""
+    for m in EXPIRY_RE.finditer(text or ""):
+        word = m.group(0).lower()
+        bare = re.match(r"\s*(through|thru|until)\b", word)
+        if bare and not re.search(r"offer|promo|special|limited|sale|rate", (text or "").lower()):
+            continue
+        d = parse_date(m.group(1))
+        if d:
+            return d
+    return None
+
+
+def start_in(text: str) -> str | None:
+    m = START_RE.search(text or "")
+    return parse_date(m.group(1)) if m else None
+
+
+# --------------------------------------------------------------------------
+# Markdown tables with captions
+# --------------------------------------------------------------------------
+
+SEP_LINE_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
+
+
+def _cells(line: str) -> list[str]:
+    s = line.strip()
+    if s.startswith("|"):
+        s = s[1:]
+    if s.endswith("|"):
+        s = s[:-1]
+    return [c.strip() for c in re.split(r"(?<!\\)\|", s)]
+
+
+class Table:
+    __slots__ = ("header", "rows", "caption", "heading", "after", "start")
+
+    def __init__(self, header, rows, caption, heading, after, start):
+        self.header = header
+        self.rows = rows          # list of (raw_line, cells)
+        self.caption = caption
+        self.heading = heading
+        self.after = after        # text between this table and the next one (footnotes)
+        self.start = start
+
+
+def parse_tables(md: str) -> list[Table]:
+    lines = (md or "").splitlines()
+    tables: list[Table] = []
+    heading = ""
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if line.lstrip().startswith("#"):
+            heading = strip_md(line)
+        if line.strip().startswith("|") and i + 1 < n and SEP_LINE_RE.match(lines[i + 1]):
+            caption = ""
+            # nearest text line above (crawls often leave runs of blank lines);
+            # a table directly above means this one has no caption of its own
+            for j in range(i - 1, max(-1, i - 30), -1):
+                t = lines[j].strip()
+                if not t or t in ("---", "* * *"):
+                    continue
+                if not t.startswith("|"):
+                    caption = strip_md(t)
+                break
+            header = _cells(line)
+            rows = []
+            k = i + 2
+            while k < n and lines[k].strip().startswith("|"):
+                if not SEP_LINE_RE.match(lines[k]):
+                    rows.append((lines[k].strip(), _cells(lines[k])))
+                k += 1
+            after_lines = []
+            m = k
+            while m < n and m < k + 14 and not lines[m].strip().startswith("|"):
+                after_lines.append(lines[m])
+                m += 1
+            tables.append(Table(header, rows, caption, heading, "\n".join(after_lines), i))
+            i = k
+            continue
+        i += 1
+    return tables
+
+
+# --------------------------------------------------------------------------
+# Products, qualifiers and values
+# --------------------------------------------------------------------------
+
+PRODUCT_PATTERNS: list[tuple[str, re.Pattern]] = [
+    (p, re.compile(rx, re.I))
+    for p, rx in [
+        ("mortgage_relief", r"rate relief"),
+        ("achieve_money_market", r"achieve money market"),
+        ("money_market", r"money market|investor'?s choice"),
+        ("high_yield_savings", r"high[- ]yield"),
+        ("bright_savings", r"bright savings"),
+        ("launchpad_savings", r"launchpad"),
+        ("you_name_it_savings", r"you[- ]name[- ]it"),
+        ("holiday_club", r"holiday club"),
+        ("health_savings", r"health savings|\bhsa\b"),
+        ("share_savings", r"share savings|regular savings"),
+        ("first_rate_checking", r"(?:1st|first) rate checking"),
+        ("free_checking", r"free checking"),
+        ("checking", r"checking"),
+        ("heloc", r"\bheloc\b|home equity line"),
+        ("home_equity_loan", r"home equity loan"),
+        ("home_improvement_loan", r"home improvement"),
+        ("powersport_loan", r"\batv\b|snowmobile|jet ski"),
+        ("boat_rv_loan", r"\bboat\b|\brv\b"),
+        ("auto_loan", r"\bauto\b|motorcycle|vehicle"),
+        ("personal_loan", r"personal loan"),
+        ("student_loan", r"student loan"),
+        ("mortgage", r"mortgage|purchase:|refinance:|conventional|home loan|-year fixed|year fixed"),
+        ("platinum_visa", r"platinum visa"),
+        ("rewards_visa", r"rewards visa"),
+        ("certificate", r"certificate|term[- ]share|\bira\b|\biras\b|\bcd\b|\bcds\b"),
+    ]
+]
+DEPOSIT_PRODUCTS = {
+    "achieve_money_market", "money_market", "high_yield_savings", "bright_savings",
+    "launchpad_savings", "you_name_it_savings", "holiday_club", "health_savings",
+    "share_savings", "first_rate_checking", "free_checking", "checking", "certificate",
+    "ira_savings",
+}
+DEPOSIT_METRICS = {"dividend_rate", "apy"}
+CARD_PRODUCTS = {"platinum_visa", "rewards_visa"}
+LOAN_PRODUCTS = {
+    "mortgage", "mortgage_relief", "heloc", "home_equity_loan", "home_improvement_loan",
+    "powersport_loan", "boat_rv_loan", "auto_loan", "personal_loan", "student_loan",
+}
+
+PRODUCT_NAMES = {
+    "mortgage_relief": "Mortgage Rate Relief Program",
+    "achieve_money_market": "Achieve Money Market",
+    "money_market": "Investor's Choice Money Market",
+    "high_yield_savings": "High-Yield Savings",
+    "bright_savings": "Bright Savings",
+    "launchpad_savings": "Launchpad Savings",
+    "you_name_it_savings": "You Name It Savings",
+    "holiday_club": "Holiday Club",
+    "health_savings": "Health Savings Account",
+    "share_savings": "Share Savings",
+    "first_rate_checking": "1st Rate Checking",
+    "free_checking": "Free Checking",
+    "checking": "Checking",
+    "heloc": "Home Equity Line of Credit",
+    "home_equity_loan": "Home Equity Loan",
+    "home_improvement_loan": "Home Improvement Loan",
+    "powersport_loan": "ATV, Snowmobile & Jet Ski Loan",
+    "boat_rv_loan": "Boat & RV Loan",
+    "auto_loan": "Auto & Motorcycle Loan",
+    "personal_loan": "Personal Loan",
+    "student_loan": "Student Loan",
+    "mortgage": "Mortgage",
+    "platinum_visa": "Platinum Visa",
+    "rewards_visa": "Rewards Visa",
+    "certificate": "Certificate",
+    "ira_savings": "Variable IRA",
+    "fee": "Fee",
+}
+
+
+def detect_product(*texts: str) -> str | None:
+    for t in texts:
+        if not t:
+            continue
+        for name, rx in PRODUCT_PATTERNS:
+            if rx.search(t):
+                return name
+    return None
+
+
+TERM_RE = re.compile(r"(\d{1,3})\s*[- ]?\s*(months?|mos?\.?|mo\b|years?|yrs?\b|yr\b)(?![a-z])", re.I)
+
+
+def term_months(text: str) -> int | None:
+    m = TERM_RE.search(text or "")
     if not m:
         return None
-    val = float(m.group(1))
-    if val == int(val) and "." not in m.group(1):
-        return f"{int(val)}%"
-    s = f"{val:.4f}".rstrip("0").rstrip(".")
-    return s + "%"
+    n = int(m.group(1))
+    return n * 12 if m.group(2).lower().startswith("y") else n
 
 
-def _is_jumbo(text: str) -> bool:
-    return "jumbo" in (text or "").lower()
+YEAR_BAND_RE = re.compile(r"((?:19|20)\d{2})\s*[-–—]\s*((?:19|20)?\d{2})(?!\d)")
+YEAR_ONE_RE = re.compile(r"((?:19|20)\d{2})(?!\d)")
 
 
-def _term_months(text: str) -> str | None:
-    m = MONTH_TERM_RE.search(text or "")
+def model_years(text: str) -> tuple[int | None, int | None] | None:
+    t = text or ""
+    if not re.search(r"model\s*year|\bmy\b", t, re.I):
+        return None
+    m = YEAR_BAND_RE.search(t)
     if m:
-        return m.group(1)
+        a = int(m.group(1))
+        b_raw = m.group(2)
+        b = int(b_raw) if len(b_raw) == 4 else (a // 100) * 100 + int(b_raw)
+        lo, hi = sorted((a, b))
+        return lo, hi
+    m = YEAR_ONE_RE.search(t)
+    if m:
+        y = int(m.group(1))
+        if re.search(r"older|prior|earlier|before", t, re.I):
+            return None, y
+        if re.search(r"newer|later|after", t, re.I):
+            return y, None
+        return y, y
     return None
 
 
-def _term_years(text: str) -> str | None:
-    m = YEAR_TERM_RE.search(text or "")
-    if m:
-        return m.group(1)
+MONEY_TOKEN_RE = re.compile(r"\$?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k|m)?(?![\d%])", re.I)
+DOLLAR_RANGE_RE = re.compile(
+    r"\$\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k|m)?(?![\d%])"
+    r"(?:\s*(?:-|–|—|to)\s*\$?\s*(\d[\d,]*(?:\.\d{1,2})?)\s*(k|m)?(?![\d%]))?",
+    re.I,
+)
+
+
+def _upper(num: str, val: float) -> float:
+    """$24,999 -> 24999.99 so whole-dollar tier tops leave no gap before the next tier."""
+    if "." not in num and num.replace(",", "").endswith("9"):
+        return val + 0.99
+    return val
+
+
+def money_range(text: str) -> tuple[float | None, float | None] | None:
+    """Parse a balance / amount tier label. Returns inclusive (lo, hi)."""
+    t = strip_md(text or "")
+    if not t or t in ("—", "-", "–", "N/A", "None"):
+        return None
+    if "$" in t:
+        m = DOLLAR_RANGE_RE.search(t)
+        nums = [(m.group(1), money_value(m.group(1), m.group(2)))]
+        if m.group(3):
+            nums.append((m.group(3), money_value(m.group(3), m.group(4))))
+    elif re.search(r"\d[\d,]{3,}", t) and not term_months(t):
+        nums = [(m.group(1), money_value(m.group(1), m.group(2))) for m in MONEY_TOKEN_RE.finditer(t)
+                if re.search(r"\d", m.group(1)) and not re.fullmatch(r"(19|20)\d{2}", m.group(1))]
+    else:
+        return None
+    if not nums:
+        return None
+    low = t.lower()
+    if re.search(r"or less|or under|and under|and below|up to|maximum|max\.?\b", low) and len(nums) == 1:
+        return None, nums[0][1]
+    if re.search(r"\bunder\b|less than|below", low) and len(nums) == 1:
+        return None, nums[0][1] - 0.01
+    if re.search(r"\+|and up|and over|and above|or more|over|minimum|at least", low) and len(nums) == 1:
+        return nums[0][1], None
+    if len(nums) >= 2:
+        lo = nums[0][1]
+        hi_num, hi = nums[1]
+        if hi < lo and "," not in hi_num and hi < 1000 <= lo:
+            hi *= 1000
+        return lo, _upper(hi_num, hi)
+    return nums[0][1], nums[0][1]
+
+
+def pct_cell(text: str) -> tuple[float, str, float | None] | None:
+    """'4.20%1' -> (4.20, '4.20%', None); '12.50% – 19.50%2' -> (12.5, '12.50% – 19.50%', 19.5)."""
+    t = strip_md(text or "")
+    ms = list(PCT_RE.finditer(t))
+    if not ms:
+        return None
+    lo = float(ms[0].group(1))
+    if len(ms) >= 2 and re.search(r"%\s*(?:[–—-]|to)\s*\d", t):
+        hi = float(ms[1].group(1))
+        return lo, f"{ms[0].group(1)}% – {ms[1].group(1)}%", hi
+    return lo, ms[0].group(1) + "%", None
+
+
+def _metric_for_header(h: str) -> str | None:
+    hl = h.lower()
+    if "apy" in hl or "yield" in hl:
+        return "apy"
+    if "dividend" in hl:
+        return "dividend_rate"
+    if "apr" in hl or "annual percentage rate" in hl:
+        return "apr"
+    if re.fullmatch(r"\s*(interest\s+)?rate\s*\d?\s*", hl) or hl.strip() in ("rate", "interest rate"):
+        return "interest_rate"
     return None
 
 
-def _money_tier(text: str) -> str:
-    t = (text or "").lower().replace(",", "")
-    nums = [n.replace(",", "") for n in re.findall(r"\$?\s*([\d]+(?:\.\d+)?)", text or "")]
-    if "25,000+" in text or "25000+" in t or "$25,000+" in text:
-        return "25000+"
-    if "10,000" in text and "24,999" in text:
-        return "10000-24999"
-    if "5,000" in text and "24,999" in text:
-        return "5000-24999"
-    if "2,500" in text and "9,999" in text:
-        return "2500-9999"
-    if re.search(r"\$100\s*[–-]", text) and "2,499" in text:
-        return "100-2499"
-    if "25,000" in text and ("99,999" in text or "and up" in t or "+" in text):
-        if "100,000+" in text or "100000+" in t:
-            return "100000+"
-        if "24,999" in text:
-            return "10000-24999"
-        return "25000+"
-    if nums:
-        return nums[0]
-    return re.sub(r"\s+", " ", (text or "").lower())[:40]
+def _cell_metric(cell: str) -> str | None:
+    c = cell.lower()
+    if re.search(r"%\s*apr|\bapr\b", c):
+        return "apr"
+    if re.search(r"%\s*apy|\bapy\b", c):
+        return "apy"
+    return None
 
 
-def extract_page_facts(
-    url: str,
-    title: str,
-    markdown: str,
-    snapshot_id: str,
-    taken_on: str,
-    fetched_at: str = "",
-) -> list[Fact]:
-    auth = page_authority(url, title)
+def _context_for_header(h: str) -> str | None:
+    hl = h.lower()
+    if "after promo" in hl:
+        return "after promotional period"
+    m = re.search(r"(1st|first)\s+(\d+)\s+months?", hl)
+    if m:
+        return f"first {m.group(2)} months"
+    return None
+
+
+def _segment(*texts: str) -> str:
+    return "business" if any("business" in (t or "").lower() for t in texts) else "personal"
+
+
+def _wrapper(*texts: str) -> str | None:
+    joined = " ".join(t or "" for t in texts).lower()
+    if "roth" in joined:
+        return "roth"
+    if "traditional" in joined:
+        return "traditional"
+    if re.search(r"\bira\b|\biras\b", joined):
+        return "ira"
+    return None
+
+
+def _clean_label(s: str) -> str:
+    return norm_space(re.sub(r"\\\*|\*+", "", strip_md(s))).strip(" :")
+
+
+def _row_label(cells: list[str]) -> str:
+    return _clean_label(cells[0]) if cells else ""
+
+
+def table_facts(page: PageRec, table: Table) -> list[Fact]:
+    header = [strip_md(h) for h in table.header]
+    roles = []
+    for h in header:
+        hl = h.lower()
+        if any(k in hl for k in ("payment", "points", "min. to open", "min to open", "vin", "mileage", "bid")):
+            roles.append("ignore")
+        elif "min. to earn" in hl or "min to earn" in hl:
+            roles.append("min_earn")
+        elif "min. balance" in hl or "minimum balance" in hl:
+            roles.append("bal_min")
+        elif "max. balance" in hl or "maximum balance" in hl:
+            roles.append("bal_max")
+        elif "loan amount" in hl:
+            roles.append("amount")
+        elif "balance" in hl or "tier" in hl:
+            roles.append("balance")
+        elif hl.startswith("term"):
+            roles.append("term")
+        elif _metric_for_header(h):
+            roles.append("metric")
+        else:
+            roles.append("label")
+    if "metric" not in roles:
+        return []
+
+    effective = effective_in(table.after) or effective_in(table.caption)
+    expires = expiry_in(table.after) or expiry_in(table.caption)
+    started = start_in(table.caption)
+    if started and (not effective or started > effective):
+        effective = started
+
     facts: list[Fact] = []
-    md = markdown or ""
+    for raw, cells in table.rows:
+        if not cells or not any(PCT_RE.search(c) for c in cells):
+            continue
+        label = _row_label(cells)
+        label_l = label.lower()
+        product = (
+            detect_product(label)
+            or detect_product(table.caption)
+            or detect_product(" ".join(header))
+            or detect_product(table.heading)
+            or detect_product(page.title)
+            # "Model Year" rows with no product named anywhere are vehicle loans
+            or ("auto_loan" if re.search(r"model\s+year", label, re.I) else None)
+        )
+        if product is None:
+            continue
+        seg = _segment(label, table.caption, urlparse(page.url).path)
+        wrapper = _wrapper(label, " ".join(header), table.caption) if product == "certificate" else None
+        row_text = " ".join(cells)
+        tm = None
+        years = None
+        bal = None
+        amt = None
+        min_earn = None
+        for role, cell in zip(roles, cells):
+            if role == "term":
+                tm = tm or term_months(cell)
+                r = money_range(cell)
+                if r and product in LOAN_PRODUCTS:
+                    amt = amt or r
+            elif role in ("balance", "bal_min", "bal_max", "amount", "min_earn"):
+                if term_months(cell) is not None and not money_range(cell):
+                    tm = tm or term_months(cell)
+                    continue
+                if role == "min_earn":
+                    r = money_range(cell)
+                    min_earn = r[0] if r and r[0] is not None else min_earn
+                elif role == "bal_min":
+                    r = money_range(cell)
+                    if r:
+                        bal = (r[0], bal[1] if bal else None)
+                elif role == "bal_max":
+                    r = money_range(cell)
+                    if r:
+                        bal = (bal[0] if bal else None, r[1] if r[1] is not None else r[0])
+                elif role == "amount":
+                    amt = money_range(cell) or amt
+                else:
+                    bal = money_range(cell) or bal
+            elif role == "label":
+                years = years or model_years(cell)
+                if tm is None:
+                    tm = term_months(cell)
+                r = money_range(re.sub(r"(?i)model\s*year\s*\d{4}(\s*[-–]\s*\d{2,4})?", "", cell))
+                if r and not years:
+                    if product in LOAN_PRODUCTS:
+                        amt = amt or r
+                    else:
+                        bal = bal or r
+        if years is None:
+            years = model_years(row_text)
+        if product == "certificate" and tm is None:
+            product = "ira_savings" if wrapper else product
+            if product == "certificate":
+                continue
+        purpose = None
+        context = None
+        if product in ("mortgage", "mortgage_relief"):
+            cap_l = (table.caption + " " + label).lower()
+            if "refinanc" in cap_l:
+                purpose = "refinance"
+            elif "purchase" in cap_l:
+                purpose = "purchase"
+            if "equity" in table.caption.lower():
+                context = "home equity refinance"
+        jumbo = "jumbo" in label_l
+        special = "special" in label_l or "special" in table.caption.lower()
+        detail_cells = [_clean_label(c) for r, c in zip(roles, cells) if r in ("label", "term", "balance", "amount")]
+        detail = ", ".join(c for c in detail_cells if c and c not in ("—", "-") and not PCT_RE.search(c))
+        if not detail_cells or not detail_cells[0] or not detect_product(detail):
+            prefix = table.caption if detect_product(table.caption) else PRODUCT_NAMES.get(product, "")
+            if prefix and prefix.lower() not in detail.lower():
+                detail = f"{prefix}: {detail}" if detail else prefix
+        for role, h, cell in zip(roles, header, cells):
+            if role != "metric" and not (role in ("balance", "label") and _cell_metric(cell) and PCT_RE.search(cell)):
+                continue
+            pv = pct_cell(cell)
+            if not pv:
+                continue
+            metric = _cell_metric(cell) or _metric_for_header(h)
+            if metric is None:
+                continue
+            if product in CARD_PRODUCTS and re.search(r"intro|balance transfer", label_l):
+                metric = "intro_apr"
+            # a deposit product quoted as an APR (or a loan as an APY) means the product
+            # guess is wrong, e.g. an uncaptioned loan table on a checking page
+            if (product in DEPOSIT_PRODUCTS) != (metric in DEPOSIT_METRICS):
+                continue
+            ctx = _context_for_header(h) or context
+            q = Qual(
+                segment=seg, wrapper=wrapper, term_months=tm, jumbo=jumbo,
+                special=special and product == "certificate",
+                purpose=purpose, context=ctx,
+                year_lo=years[0] if years else None, year_hi=years[1] if years else None,
+                bal_lo=bal[0] if bal else None, bal_hi=bal[1] if bal else None,
+                amt_lo=amt[0] if amt else None, amt_hi=amt[1] if amt else None,
+            )
+            facts.append(Fact(
+                product=product, metric=metric, qual=q, value=pv[0], display=pv[1],
+                label=label or table.caption, quote=raw, url=page.url,
+                snapshot_id=page.snapshot_id, taken_on=page.taken_on, fetched_at=page.fetched_at,
+                authority=page.authority, page_kind=page.kind, value_hi=pv[2], detail=detail,
+                effective=effective, expires=expires, min_earn=min_earn,
+            ))
+    return _ladder_amounts(facts)
+
+
+def _ladder_amounts(facts: list[Fact]) -> list[Fact]:
+    """'$300,000 or less' rows in one table form a ladder: (200k, 300k]."""
+    groups: dict[tuple, list[int]] = {}
+    for i, f in enumerate(facts):
+        if f.qual.amt_lo is None and f.qual.amt_hi is not None:
+            key = (f.product, f.metric, f.qual.purpose, f.qual.context, f.qual.term_months, f.qual.segment)
+            groups.setdefault(key, []).append(i)
+    out = list(facts)
+    for idxs in groups.values():
+        caps = sorted({facts[i].qual.amt_hi for i in idxs})
+        for i in idxs:
+            cap = facts[i].qual.amt_hi
+            lower = [c for c in caps if c < cap]
+            lo = round(max(lower) + 0.01, 2) if lower else 0.0
+            out[i] = replace(facts[i], qual=replace(facts[i].qual, amt_lo=lo))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Prose facts
+# --------------------------------------------------------------------------
+
+PROSE_RATE_RE = re.compile(
+    r"(?P<pre>[^\n%]{0,160}?)(?P<pct>\d{1,2}(?:\.\d+)?%(?:\s*[–—-]\s*\d{1,2}(?:\.\d+)?%)?)\s*(?P<post>[^\n]{0,60})",
+)
+FEE_LINE_RE = re.compile(r"^(?P<label>[^\n:$|]{3,90}?\bfee\b[^\n:$|]{0,40}?)\s*[:\-–]\s*\$\s*(?P<amt>\d[\d,]*(?:\.\d{2})?)", re.I)
+
+
+def prose_facts(page: PageRec) -> list[Fact]:
+    facts: list[Fact] = []
     heading = ""
-
-    def add(key, product, metric, value, display, quote="", authority=None):
-        if not value:
-            return
-        facts.append(
-            Fact(
-                key=key,
-                product=product,
-                metric=metric,
-                value=value,
-                display=display,
-                url=url,
-                snapshot_id=snapshot_id,
-                taken_on=taken_on,
-                authority=authority if authority is not None else auth,
-                quote=(quote or display)[:240],
-                fetched_at=fetched_at,
-            )
+    for raw in page.markdown.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if line.startswith("#"):
+            heading = strip_md(line)
+            continue
+        if line.startswith("|") or len(line) > 400:
+            continue
+        clean = strip_md(line)
+        fm = FEE_LINE_RE.match(clean)
+        if fm:
+            amt = float(fm.group("amt").replace(",", ""))
+            label = norm_space(fm.group("label"))
+            facts.append(Fact(
+                product="fee", metric="fee", qual=Qual(context=label.lower()), value=amt,
+                display=f"${fm.group('amt')}", label=label, detail=label, quote=line, url=page.url,
+                snapshot_id=page.snapshot_id, taken_on=page.taken_on, fetched_at=page.fetched_at,
+                authority=page.authority, page_kind=page.kind,
+                effective=effective_in(clean), expires=expiry_in(clean),
+            ))
+            continue
+        pcts = PCT_RE.findall(clean)
+        if not pcts or len(pcts) > 2:
+            continue
+        m = PROSE_RATE_RE.search(clean)
+        if not m:
+            continue
+        around = clean
+        metric = None
+        post = m.group("post").lower()
+        pre = m.group("pre").lower()
+        if re.match(r"\s*(intro\s+)?apr\b", post) or re.search(r"\bapr\b[:\s]*$", pre):
+            metric = "intro_apr" if "intro" in (pre + post) else "apr"
+        elif re.match(r"\s*apy\b", post) or re.search(r"\bapy\b[:\s]*$", pre):
+            metric = "apy"
+        elif re.search(r"dividend rate[:\s]*$", pre):
+            metric = "dividend_rate"
+        if metric is None:
+            continue
+        product = detect_product(pre)
+        if product is None and page.authority >= AUTHORITY["official"]:
+            product = detect_product(heading)
+        if product is None:
+            continue
+        tm = term_months(pre)
+        if product == "certificate" and tm is None:
+            continue
+        if product in DEPOSIT_PRODUCTS and metric not in ("apy", "dividend_rate"):
+            continue
+        if product in LOAN_PRODUCTS | CARD_PRODUCTS and metric not in ("apr", "intro_apr"):
+            continue
+        if product in CARD_PRODUCTS and metric == "intro_apr" and tm:
+            ctx = f"intro {tm} months"
+        else:
+            ctx = None
+        pv = pct_cell(m.group("pct"))
+        if not pv:
+            continue
+        q = Qual(
+            segment=_segment(pre, heading if product in CARD_PRODUCTS else ""),
+            term_months=tm if product not in CARD_PRODUCTS else None,
+            jumbo="jumbo" in pre, special="special" in pre and product == "certificate",
+            context=ctx,
         )
+        name = PRODUCT_NAMES.get(product, product)
+        if product == "certificate":
+            name = f"{tm}-month {'jumbo ' if q.jumbo else ''}certificate"
+        facts.append(Fact(
+            product=product, metric=metric, qual=q, value=pv[0], display=pv[1],
+            label=norm_space(m.group("pre"))[-80:] or heading, quote=line, url=page.url,
+            snapshot_id=page.snapshot_id, taken_on=page.taken_on, fetched_at=page.fetched_at,
+            authority=page.authority, page_kind=page.kind, value_hi=pv[2],
+            detail=("Business " if q.segment == "business" and "business" not in name.lower() else "") + name,
+            effective=effective_in(around), expires=expiry_in(around),
+        ))
+    return facts
 
-    # Expired promo: still extract but mark low authority if ended before taken_on
-    ended = ENDED_RE.search(md)
-    expired = False
-    if ended and ended.group(1) < taken_on:
-        expired = True
 
-    tables = parse_tables(md)
-    # Walk lines to attach nearby headings to tables
-    lines = md.splitlines()
-    last_heading = ""
-    table_idx = 0
+# --------------------------------------------------------------------------
+# Non-rate structured evidence
+# --------------------------------------------------------------------------
+
+DAY = r"(?:mon|tue|wed|thu|fri|sat|sun)[a-z]*"
+SCHEDULE_LINE_RE = re.compile(rf"^\s*\**\s*({DAY}(?:\s*[-–—]\s*{DAY})?)\s*:\s*(.+?)\s*$", re.I)
+HOURS_LABEL_RE = re.compile(r"^\s*\**\s*(lobby|drive[- ]?up|drive[- ]?thru|drive[- ]?through)\s*(?:hours)?\s*\**\s*:?\s*(.*)$", re.I)
+BRANCH_NAME_RES = [
+    re.compile(r"(?:phone number for|for) the ([A-Z][\w.'’ -]{1,40}?) (?:branch|Branch|learning lab|Learning Lab)\b"),
+    re.compile(r"The ([A-Z][\w.'’ -]{1,40}?) (?:Dupaco )?(?:branch|Branch) is located"),
+    re.compile(r"\b([A-Z][\w.'’-]+(?: [A-Z][\w.'’-]+){0,3}) (?:branch|Branch|Learning Lab)\b"),
+]
+
+
+def _norm_time(s: str) -> str:
+    s = s.replace("—", "–").replace(" - ", "–")
+    s = re.sub(r"(?<=[\dm.])\s*-\s*(?=\d|noon)", "–", s)
+    return norm_space(s)
+
+
+def hours_facts(page: PageRec) -> list[Fact]:
+    """Lobby / drive-up schedules printed as day-range: time lines under a label."""
+    lines = page.markdown.splitlines()
+    facts: list[Fact] = []
     i = 0
-    table_heads: list[str] = []
     while i < len(lines):
-        if lines[i].startswith("#"):
-            last_heading = re.sub(r"^#+\s*", "", lines[i]).strip()
-        if (
-            lines[i].strip().startswith("|")
-            and i + 1 < len(lines)
-            and re.match(r"^\s*\|[\s:|-]+\|\s*$", lines[i + 1])
-        ):
-            table_heads.append(last_heading)
-            while i < len(lines) and lines[i].strip().startswith("|"):
-                i += 1
+        m = HOURS_LABEL_RE.match(strip_md(lines[i]) if lines[i].strip() else "")
+        if not m:
+            i += 1
             continue
-        # non-heading caption lines immediately above tables
-        if lines[i].strip() and not lines[i].startswith("|") and not lines[i].startswith("#"):
-            nxt = lines[i + 1] if i + 1 < len(lines) else ""
-            nxt2 = lines[i + 2] if i + 2 < len(lines) else ""
-            if nxt.strip().startswith("|") and re.match(r"^\s*\|[\s:|-]+\|\s*$", nxt2):
-                last_heading = lines[i].strip()
-        i += 1
+        kind = "lobby" if m.group(1).lower().startswith("lobby") else "drive_up"
+        sched: list[str] = []
+        raw_lines: list[str] = []
+        rest = m.group(2).strip()
+        if rest:
+            sm = SCHEDULE_LINE_RE.match(rest)
+            if sm:
+                sched.append(f"{sm.group(1)}: {_norm_time(sm.group(2))}")
+                raw_lines.append(lines[i].strip())
+        j = i + 1
+        while j < len(lines) and j < i + 14:
+            t = strip_md(lines[j])
+            if not t:
+                j += 1
+                continue
+            if HOURS_LABEL_RE.match(t):
+                break
+            sm = SCHEDULE_LINE_RE.match(t)
+            if not sm:
+                break
+            sched.append(f"{sm.group(1)}: {_norm_time(sm.group(2))}")
+            raw_lines.append(lines[j].strip())
+            j += 1
+        if sched:
+            context = page.markdown[max(0, page.markdown.find(raw_lines[0]) - 900): page.markdown.find(raw_lines[0])]
+            branch = _branch_name(context, page.title)
+            facts.append(Fact(
+                product="hours", metric=kind, qual=Qual(context=(branch or "").lower() or None),
+                value=float(len(sched)), display="; ".join(sched), label=branch or page.title,
+                quote=" ".join([lines[i].strip()] + raw_lines if not rest else raw_lines),
+                url=page.url, snapshot_id=page.snapshot_id, taken_on=page.taken_on,
+                fetched_at=page.fetched_at, authority=page.authority, page_kind=page.kind,
+                effective=page.published,
+            ))
+        i = max(j, i + 1)
+    return facts
 
-    # Re-parse with captions: use table order
-    # Simpler: for each table, use header names
-    for ti, (header, rows) in enumerate(tables):
-        h = _hdr(header)
-        caption = table_heads[ti] if ti < len(table_heads) else ""
-        cap = (caption + " " + h).lower()
 
-        row0 = " ".join(rows[0]).lower() if rows else ""
-        # Certificates (do not use "min. to earn" alone — savings tables share that column)
-        is_cd_table = (
-            "certificate" in h
-            or "certificate" in cap
-            or "certificate" in row0
-            or "term share" in cap
-            or ("term" in h and "apy" in h and "month" in row0 and "balance" not in h)
-        )
-        if is_cd_table:
-            name_i = 0
-            apy_i = None
-            rate_i = None
-            min_i = None
-            for j, col in enumerate(header):
-                cl = col.lower()
-                if "apy" in cl or "yield" in cl:
-                    apy_i = j
-                elif "dividend" in cl or (cl.strip() == "rate"):
-                    rate_i = j
-                elif "min" in cl:
-                    min_i = j
-                elif "certificate" in cl or "account type" in cl:
-                    name_i = j
-            for row in rows:
-                name = row[name_i] if name_i < len(row) else (row[0] if row else "")
-                if not name or name.lower().startswith("---"):
-                    continue
-                if "apy" not in h and "yield" not in h:
-                    # might be a different table
-                    pass
-                apy = norm_pct(row[apy_i]) if apy_i is not None and apy_i < len(row) else None
-                rate = norm_pct(row[rate_i]) if rate_i is not None and rate_i < len(row) else None
-                jumbo = "jumbo" if _is_jumbo(name) else "standard"
-                months = _term_months(name)
-                if months and apy:
-                    a = 0 if expired else auth
-                    add(
-                        f"cd|{months}|{jumbo}|apy",
-                        "certificate",
-                        "apy",
-                        apy,
-                        f"{name}: {apy} APY",
-                        name + " " + apy,
-                        authority=a,
-                    )
-                if months and rate:
-                    add(
-                        f"cd|{months}|{jumbo}|rate",
-                        "certificate",
-                        "rate",
-                        rate,
-                        f"{name}: {rate} dividend rate",
-                        authority=0 if expired else auth,
-                    )
+def _branch_name(context: str, title: str) -> str | None:
+    for rx in BRANCH_NAME_RES:
+        for found in reversed(rx.findall(context)):
+            name = norm_space(found)
+            name = re.sub(r"^(?:the|Dupaco|Dupaco’s|Dupaco's)\s+", "", name)
+            if re.search(r"president|manager|officer|director|vice|assistant|avp|svp", name, re.I):
+                continue
+            if name and name.lower() not in ("dupaco", "the", "newest", "new"):
+                return name
+    m = re.search(r"([A-Z][\w.'’-]+(?: [A-Z][\w.'’-]+){0,3}) (?:branch|Branch|Learning Lab)", title or "")
+    return norm_space(m.group(1)) if m else None
+
+
+COUNT_WORDS = {w: i for i, w in enumerate(
+    "zero one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen "
+    "sixteen seventeen eighteen nineteen twenty".split())}
+BRANCH_COUNT_RE = re.compile(
+    r"\b(\d{1,3}|" + "|".join(COUNT_WORDS) + r")\s+(?:full[- ]service\s+)?(?:branch(?:es)?(?:\s+office)?(?:\s+locations?)?|branch offices)\b",
+    re.I,
+)
+ROUTING_RE = re.compile(r"routing(?:\s+and\s+transit)?\s*(?:number|no\.?|#)?[^0-9\n]{0,60}?\b(\d{9})\b|\bABA\s+(?:routing\s+)?(?:number|no\.?)?[^0-9\n]{0,30}\b(\d{9})\b", re.I)
+ADDRESS_RE = re.compile(
+    r"\b(\d{2,6}\s+(?:[NSEW]\.?\s+)?[A-Z0-9][\w.'’]*(?:\s+[A-Z0-9][\w.'’]*){0,4}\s+"
+    r"(?:St|Street|Ave|Avenue|Rd|Road|Ln|Lane|Dr|Drive|Blvd|Boulevard|Hwy|Highway|Pkwy|Parkway|Way|Ct|Court|Pl|Place|Cir|Circle|Trl|Trail|Sq|Square)\b\.?"
+    r"(?:\s+\d{1,4})?,?\s+[A-Z][\w.' ]{1,30},\s*(?:IA|IL|WI|Iowa|Illinois|Wisconsin),?\s*\d{5}(?:-\d{4})?)"
+)
+CLOSURE_RE = re.compile(
+    r"([^.\n]{0,160}?\b(?:will\s+(?:permanently\s+)?close|closed|closing|will\s+be\s+closed|closes)\b[^.\n]{0,80}?"
+    + DATE_PAT + r"[^.\n]{0,80}\.?)",
+    re.I,
+)
+
+
+def misc_facts(page: PageRec) -> list[Fact]:
+    md = page.markdown
+    out: list[Fact] = []
+
+    def add(product, metric, value, display, quote, label="", qual=Qual(), effective=None):
+        out.append(Fact(
+            product=product, metric=metric, qual=qual, value=value, display=display,
+            label=label, quote=norm_space(quote)[:400], url=page.url,
+            snapshot_id=page.snapshot_id, taken_on=page.taken_on, fetched_at=page.fetched_at,
+            authority=page.authority, page_kind=page.kind,
+            effective=effective or page.published,
+        ))
+
+    for m in ROUTING_RE.finditer(md):
+        num = m.group(1) or m.group(2)
+        line = _line_at(md, m.start())
+        add("routing_number", "number", float(num), num, line)
+
+    for m in BRANCH_COUNT_RE.finditer(md):
+        raw = m.group(1).lower()
+        n = int(raw) if raw.isdigit() else COUNT_WORDS[raw]
+        sent = _sentence_at(md, m.start())
+        lead = md[max(0, m.start() - 40): m.start()]
+        # a total for Dupaco, not a delta ("adding two branch locations") or another institution
+        if not re.search(r"(?:\b(?:has|have|operates|operating|across|employees and)|dupaco[’']s)\s+"
+                         r"(?:(?:over|more than|nearly|about|almost|now|a total of)\s+)?$", lead, re.I):
             continue
-
-        # Savings / checking with balance tiers
-        if "balance" in h and ("apy" in h or "yield" in h or "dividend" in h):
-            name_i = 0
-            tier_i = None
-            apy_i = None
-            rate_i = None
-            for j, col in enumerate(header):
-                cl = col.lower()
-                if "account" in cl or "type" in cl:
-                    name_i = j
-                elif "balance" in cl or "tier" in cl:
-                    tier_i = j
-                elif "apy" in cl or "yield" in cl:
-                    apy_i = j
-                elif "dividend" in cl:
-                    rate_i = j
-            # single-column product name from caption
-            for row in rows:
-                name = row[name_i] if name_i < len(row) else ""
-                if not name:
-                    name = caption
-                nl = name.lower()
-                tier = row[tier_i] if tier_i is not None and tier_i < len(row) else ""
-                apy = norm_pct(row[apy_i]) if apy_i is not None and apy_i < len(row) else None
-                rate = norm_pct(row[rate_i]) if rate_i is not None and rate_i < len(row) else None
-                tkey = _money_tier(tier)
-                product = "other_savings"
-                if "share savings" in nl and "business" not in nl:
-                    product = "share_savings"
-                elif "bright savings" in nl:
-                    product = "bright_savings"
-                elif "1st rate checking" in nl or "first rate checking" in nl:
-                    product = "checking" if "business" not in nl else "biz_checking"
-                elif "free checking" in nl:
-                    product = "free_checking"
-                elif "money market" in nl or "investor" in nl:
-                    product = "money_market"
-                elif "high-yield" in nl or "high yield" in nl:
-                    product = "hy_savings"
-                elif "you name it" in nl or "you-name-it" in nl:
-                    product = "yni_savings"
-                elif "holiday" in nl:
-                    product = "holiday"
-                elif "launchpad" in nl:
-                    product = "launchpad"
-                if apy:
-                    add(
-                        f"{product}|{tkey}|apy",
-                        product,
-                        "apy",
-                        apy,
-                        f"{name} ({tier}): {apy} APY",
-                        f"{name} {tier} {apy}",
-                    )
-                if rate:
-                    add(
-                        f"{product}|{tkey}|rate",
-                        product,
-                        "rate",
-                        rate,
-                        f"{name} ({tier}): {rate} dividend rate",
-                    )
+        if not (re.search(r"\bdupaco\b", sent, re.I) or re.match(r"\s*it has\b", sent, re.I)):
             continue
-
-        # Auto loans
-        if "loan program" in h and "term" in h:
-            for row in rows:
-                if len(row) < 3:
-                    continue
-                prog, term, apr_s = row[0], row[1], row[2]
-                apr = norm_pct(apr_s)
-                months = _term_months(term)
-                years_band = re.sub(r"\s+", " ", prog).strip()
-                if apr and months:
-                    add(
-                        f"auto|{years_band.lower()}|{months}|apr",
-                        "auto",
-                        "apr",
-                        apr,
-                        f"{prog}, {term}: {apr} APR",
-                        f"{prog} {term} {apr}",
-                    )
+        if n < 2:
             continue
+        add("branch_count", "count", float(n), str(n), sent)
 
-        # Mortgage
-        if "program" in h and "apr" in h and ("rate" in h or "points" in h):
-            for row in rows:
-                if len(row) < 2:
-                    continue
-                prog = row[0]
-                rate = norm_pct(row[1] if len(row) > 1 else "")
-                apr = None
-                for cell in row:
-                    if "apr" in header[row.index(cell)].lower() if cell in row and row.index(cell) < len(header) else False:
-                        pass
-                # APR column
-                for j, col in enumerate(header):
-                    if col.lower().strip() == "apr" and j < len(row):
-                        apr = norm_pct(row[j])
-                years = _term_years(prog)
-                pl = prog.lower()
-                purpose = "refi" if "refinance" in pl else "purchase" if "purchase" in pl else "home"
-                amount = ""
-                if "100,000" in prog or "100000" in prog.replace(",", ""):
-                    amount = "100k"
-                elif "832,750" in prog or "832750" in prog.replace(",", ""):
-                    amount = "832k"
-                elif "300,000" in prog or "300000" in prog.replace(",", ""):
-                    amount = "300k"
-                elif "200,000" in prog or "200000" in prog.replace(",", ""):
-                    amount = "200k"
-                if years and rate:
-                    add(
-                        f"mortgage|{purpose}|{years}|{amount}|rate",
-                        "mortgage",
-                        "rate",
-                        rate,
-                        f"{prog}: {rate} rate" + (f" / {apr} APR" if apr else ""),
-                        prog,
-                    )
-                if years and apr:
-                    add(
-                        f"mortgage|{purpose}|{years}|{amount}|apr",
-                        "mortgage",
-                        "apr",
-                        apr,
-                        f"{prog}: {apr} APR",
-                    )
+    for m in ADDRESS_RE.finditer(md):
+        addr = norm_space(m.group(1))
+        before = md[max(0, m.start() - 160): m.start()]
+        heading = ""
+        for hl in reversed(before.splitlines()):
+            if hl.strip():
+                heading = strip_md(hl)
+                break
+        add("address", "address", 0.0, addr, addr, label=heading, qual=Qual(context=heading.lower() or None))
+
+    for m in CLOSURE_RE.finditer(md):
+        sent = norm_space(m.group(1))
+        d = parse_date(m.group(2))
+        if not d:
             continue
+        add("closure", "date", 0.0, d, sent, label=page.title)
+    return out
 
-        # Personal loans: Term | APR
-        if ("months" in h or "term" in h) and "apr" in h and "loan program" not in h and "program" not in h:
-            # avoid matching random tables
-            if "personal" in cap or "payment example" in md[max(0, md.find(header[0]) - 200) : md.find(header[0]) + 50].lower() if header else False:
-                pass
-            for row in rows:
-                if len(row) < 2:
-                    continue
-                months = _term_months(row[0])
-                apr = norm_pct(row[1])
-                if months and apr and months in {"12", "24", "36", "48", "60", "72"}:
-                    # personal loan rates are typically 8-18%
-                    try:
-                        v = float(apr.rstrip("%"))
-                    except ValueError:
-                        continue
-                    if 7 <= v <= 25:
-                        add(
-                            f"ploan|{months}|apr",
-                            "personal_loan",
-                            "apr",
-                            apr,
-                            f"{months}-month personal loan: {apr} APR",
-                        )
-            continue
 
-        # Credit cards: Card Type | APR
-        if "card" in h and "apr" in h:
-            for row in rows:
-                if len(row) < 2:
-                    continue
-                name, apr_s = row[0], row[1]
-                apr = norm_pct(apr_s)
-                if not apr:
-                    continue
-                nl = name.lower()
-                slug = re.sub(r"[^a-z0-9]+", "_", nl).strip("_")
-                add(f"card|{slug}|apr", "credit_card", "apr", apr, f"{name}: {apr} APR", name)
-            continue
+def _line_at(md: str, pos: int) -> str:
+    a = md.rfind("\n", 0, pos) + 1
+    b = md.find("\n", pos)
+    return strip_md(md[a: b if b >= 0 else len(md)])
 
-    # Prose certificates (selftest + stray lines)
-    for rx in (PROSE_CD_RE2, PROSE_CD_RE):
-        for m in rx.finditer(md):
-            months, apy_s = m.group(1), m.group(2)
-            jumbo = "jumbo" if "jumbo" in m.group(0).lower() else "standard"
-            a = 0 if expired else auth
-            apy = norm_pct(apy_s + "%")
-            add(
-                f"cd|{months}|{jumbo}|apy",
-                "certificate",
-                "apy",
-                apy or (apy_s + "%"),
-                f"{months}-month certificate: {apy_s}% APY",
-                m.group(0)[:200],
-                authority=a,
-            )
 
-    # Lost debit card fee
-    for m in FEE_RE.finditer(md):
-        add("fee|lost_debit", "fee", "usd", f"${m.group(1)}", f"Lost debit card replacement: ${m.group(1)}")
+def _sentence_at(md: str, pos: int) -> str:
+    a = max(md.rfind(". ", 0, pos), md.rfind("\n", 0, pos))
+    b_candidates = [x for x in (md.find(". ", pos), md.find("\n", pos)) if x >= 0]
+    b = min(b_candidates) if b_candidates else len(md)
+    return strip_md(md[a + 1: b + 1])
 
-    # Routing
-    if ROUTING_RE.search(md) and auth >= 5:
-        add("routing", "routing", "number", "273974581", "Routing number: 273974581")
 
-    # Phone
-    if PHONE_RE.search(md) and auth >= 5:
-        add("phone", "phone", "number", "800-373-7600", "Phone: 800-373-7600")
-
-    # Join URL
-    if "join.dupaco.com" in md.lower() and ("/about/join" in url.lower() or auth >= 7):
-        add("url|join", "join", "url", "https://join.dupaco.com/", "Join online at https://join.dupaco.com/")
-
-    # CD rates URL — official savings page
-    if "/personal/savings-account" in url.lower():
-        add(
-            "url|cd_rates",
-            "cd_rates_url",
-            "url",
-            "https://www.dupaco.com/personal/savings-account#rates",
-            "Certificate rates: https://www.dupaco.com/personal/savings-account#rates",
-        )
-
-    # Locator
-    if url.rstrip("/").lower().endswith("dupaco.com/contact") or url.rstrip("/").lower().endswith("/contact"):
-        add(
-            "url|locator",
-            "locator_url",
-            "url",
-            "https://www.dupaco.com/contact",
-            "Branch and ATM locator: https://www.dupaco.com/contact",
-        )
-
-    # Branch count
-    for rx in (BRANCH_COUNT_RE, BRANCH_COUNT_RE2):
-        m = rx.search(md)
-        if m:
-            add(
-                "branch_count",
-                "branch_count",
-                "count",
-                m.group(1),
-                f"{m.group(1)} branch office locations",
-                m.group(0),
-            )
-
-    # Galena
-    m = GALENA_RE.search(md)
-    if m:
-        add(
-            "branch|galena|address",
-            "branch_address",
-            "address",
-            m.group(1),
-            f"Galena Branch: {m.group(1)}",
-        )
-
-    # Hy-Vee
-    for rx in (HYVEE_RE, HYVEE_RE2):
-        m = rx.search(md)
-        if m:
-            add(
-                "hyvee|close",
-                "hyvee",
-                "date",
-                "March 31, 2026",
-                "The Hy-Vee branch was scheduled to close March 31, 2026.",
-            )
-            break
-    if "hy-vee" in md.lower() and KEYWEST_RE.search(md) and SYCAMORE_RE.search(md):
-        add(
-            "hyvee|redirect",
-            "hyvee",
-            "branches",
-            "Key West and Sycamore",
-            "Hy-Vee branch members can use the Key West and Sycamore Street branches.",
-        )
-
-    # Forbes
-    if FORBES_FIFTH_RE.search(md) or ("fifth time" in md.lower() and "forbes" in md.lower()):
-        add("forbes", "forbes", "count", "fifth", "Forbes has recognized Dupaco a fifth time as a top / Best-in-State credit union.")
-
-    # Home$tart
-    m = HOMESTART_RE.search(md)
-    if m or ("home$tart" in md.lower() and "15,000" in md):
-        add(
-            "homestart",
-            "homestart",
-            "usd",
-            "15000",
-            "Home$tart (FHLB) provides up to $15,000 toward down payment and closing costs for first-time homebuyers.",
-        )
-
-    # VTO
-    m = VTO_RE.search(md)
-    if m:
-        add("vto", "vto", "count", "294", "294 Dupaco employees used Volunteer Time Off in 2023.")
-
-    # Membership
-    if LIVE_WORK_RE.search(md) and IOWA_RE.search(md) and ILLINOIS_RE.search(md) and WISCONSIN_RE.search(md):
-        add(
-            "membership",
-            "membership",
-            "states",
-            "Iowa Illinois Wisconsin",
-            "People who live or work in Dupaco's charter area of counties in Iowa, Illinois and Wisconsin.",
-        )
-
-    # Mobile wallets
-    if APPLE_RE.search(md) and GOOGLE_RE.search(md) and SAMSUNG_RE.search(md) and auth >= 3:
-        add(
-            "mobile_wallet",
-            "mobile_wallet",
-            "list",
-            "Apple Pay, Google Pay, Samsung Pay",
-            "Yes — add Dupaco debit and credit cards to Apple Pay, Google Pay, or Samsung Pay; you can set a default.",
-        )
-
-    # Student loans
-    if "/personal/loans/student" in url.lower() or (
-        "student loan" in md.lower() and ORIGINATION_RE.search(md) and STUDENT_FLEX_RE.search(md) and auth >= 7
-    ):
-        add(
-            "student_loan",
-            "student_loan",
-            "desc",
-            "student loan",
-            "Dupaco offers student loans (new or refinance) with flexible repayment, $0 origination fees, and no prepayment penalties.",
-        )
-
-    # Hours
-    if HOURS_BLOCK_RE.search(md) or ("8:30 a.m." in md.lower() and "12:30" in md and "lobby" in md.lower()):
-        add(
-            "hours|lobby|typical",
-            "hours_lobby",
-            "text",
-            "8:30",
-            "Typical lobby hours: Monday–Thursday 8:30 a.m.–5 p.m., Friday 8:30 a.m.–6 p.m., Saturday 8:30 a.m.–12:30 p.m., Sunday closed. Hours vary by branch — which branch, or all branches?",
-        )
-    if NINE_FIVE_RE.search(md) and "lobby" in md.lower():
-        add(
-            "hours|lobby|alt",
-            "hours_lobby_alt",
-            "text",
-            "9 a.m.",
-            "Some branches use Monday–Friday 9 a.m.–5 p.m. with Saturday and Sunday closed.",
-        )
-    if DRIVEUP_RE.search(md) or re.search(r"Drive-up\s*\n\s*Monday-Friday:\s*8 a.m.", md):
-        add(
-            "hours|driveup",
-            "hours_driveup",
-            "text",
-            "8 a.m.",
-            "Drive-up hours at most branches: Monday–Friday 8 a.m.–6 p.m.; Saturday varies (9 a.m.–noon or 8:30 a.m.–12:30 p.m.); Sunday ATM only. Ask which branch for exact hours.",
-        )
-    if NOON_SAT_RE.search(md):
-        add(
-            "hours|noon",
-            "hours_noon",
-            "text",
-            "noon",
-            "Some Saturday schedules run 9 a.m.–noon.",
-        )
-
-    # Credit card APRs from prose (personal cards)
-    if "/personal/credit-cards" in url.lower():
-        m = re.search(r"Platinum Visa.{0,200}?(\d+\.\d+)%[–-](\d+\.\d+)%\s*APR", md, re.I | re.S)
-        if m:
-            add("card|platinum_visa|apr_low", "credit_card", "apr", norm_pct(m.group(1) + "%") or m.group(1) + "%",
-                f"Platinum Visa standard APR {m.group(1)}%–{m.group(2)}%", "Platinum Visa")
-            add("card|platinum_visa|apr_high", "credit_card", "apr_high", norm_pct(m.group(2) + "%") or m.group(2) + "%",
-                f"Platinum Visa up to {m.group(2)}% APR")
-        m = re.search(r"Rewards Visa.{0,200}?(\d+\.\d+)%[–-](\d+\.\d+)%\s*APR", md, re.I | re.S)
-        if m:
-            add("card|rewards_visa|apr_low", "credit_card", "apr", norm_pct(m.group(1) + "%") or m.group(1) + "%",
-                f"Rewards Visa {m.group(1)}%–{m.group(2)}% APR", "Rewards Visa")
-        if re.search(r"Business Platinum", md, re.I):
-            pass
-
-    if "/business/credit-cards" in url.lower():
-        m = re.search(r"Business Platinum Visa.{0,80}?(\d+\.\d+)\s*%", md, re.I | re.S)
-        if m:
-            add("card|business_platinum_visa|apr", "credit_card", "apr", norm_pct(m.group(1) + "%") or m.group(1) + "%",
-                f"Business Platinum Visa variable {m.group(1)}% APR", "Business Platinum Visa")
-        m = re.search(r"Business Rewards Visa.{0,80}?(\d+\.\d+)\s*%", md, re.I | re.S)
-        if m:
-            add("card|business_rewards_visa|apr", "credit_card", "apr", norm_pct(m.group(1) + "%") or m.group(1) + "%",
-                f"Business Rewards Visa variable {m.group(1)}% APR", "Business Rewards Visa")
-
-    # Contact homepage hours mention
-    if url.rstrip("/").lower() in {"https://www.dupaco.com", "https://www.dupaco.com/"} or url.rstrip("/").endswith("/contact"):
-        if "8:30" in md:
-            add(
-                "hours|lobby|typical",
-                "hours_lobby",
-                "text",
-                "8:30",
-                "Typical lobby hours include 8:30 a.m. openings (Mon–Thu 8:30 a.m.–5 p.m., Fri 8:30 a.m.–6 p.m., Sat 8:30 a.m.–12:30 p.m. at many branches). Hours vary — which branch, or all branches?",
-            )
-
+def extract_page_facts(page: PageRec) -> list[Fact]:
+    facts: list[Fact] = []
+    for t in parse_tables(page.markdown):
+        facts.extend(table_facts(page, t))
+    facts.extend(prose_facts(page))
+    facts.extend(hours_facts(page))
+    facts.extend(misc_facts(page))
     return facts

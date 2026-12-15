@@ -1,6 +1,6 @@
 # Dupaco temporal knowledge system — complete build spec
 
-**Status:** Implemented. Public eval **0.969** (selftest **1.0**). Remaining public miss is `dup-005` (empty `must_include`, scorer zeros it without `--judge`; answer still lists all CD terms). GitHub push next.
+**Status:** Post-review fixes landed locally (not pushed). Explicit `Qual` model, full-snapshot temporal views, expiry gating, grounded citations, shared conflict resolution. Public eval **0.9643**; regression suite **31/31**. Not pushed (per request).
 
 ## Goal
 
