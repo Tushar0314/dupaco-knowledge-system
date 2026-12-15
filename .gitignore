@@ -1,0 +1,16 @@
+results/
+__pycache__/
+*.pyc
+.DS_Store
+.env
+.venv/
+venv/
+
+# Assignment data — do not publish
+snapshots/
+**/snapshots/0*/
+**/snapshots_zip/
+hackathon-knowledge-kit-participant/
+hackathon-knowledge-kit-participant.zip
+Knowledge-Hackathon-Assignment.pdf
+task.md
