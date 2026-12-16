@@ -67,13 +67,30 @@ class SnapshotIndex:
         heading = ""
         seen_page: set[str] = set()
         seen_sents: set[int] = set()
+        # Merge a trailing validity-only paragraph into the prior block so
+        # "…bonus.\n\nOffer ended …" is one passage for retrieval.
+        merged_blocks: list[tuple[str, str]] = []  # (heading, text)
+        pending: tuple[str, str] | None = None
         for block in _blocks(page.markdown):
             if block.startswith("#"):
+                if pending:
+                    merged_blocks.append(pending)
+                    pending = None
                 heading = strip_md(block)
                 continue
             text = strip_md(block)
             if len(text) < 25 or text.count("|") > 3:
                 continue
+            if pending and _looks_like_validity_only(text):
+                merged_blocks.append((pending[0], pending[1] + " " + text))
+                pending = None
+                continue
+            if pending:
+                merged_blocks.append(pending)
+            pending = (heading, text)
+        if pending:
+            merged_blocks.append(pending)
+        for heading, text in merged_blocks:
             for chunk in _chunks(text):
                 body = frozenset(content_stems(chunk))
                 if not body:
@@ -97,6 +114,20 @@ class SnapshotIndex:
 
 
 BOILERPLATE_PAGES = 5
+
+
+def _looks_like_validity_only(text: str) -> bool:
+    """Short paragraph that mainly states offer effective/expiry timing."""
+    t = (text or "").strip()
+    if len(t) > 180:
+        return False
+    return bool(re.search(
+        r"\b(?:offer|promotion|promo|special)?\s*"
+        r"(?:ended|ends|expired|expires|expiring|valid\s+(?:through|thru|until)|"
+        r"good\s+(?:through|thru|until)|available\s+(?:through|thru|until)|"
+        r"starting|beginning|begins|starts|effective)\b",
+        t, re.I,
+    )) and not re.search(r"\b(?:bonus|reward|get a|take out)\b|\$\s?\d{2,}", t, re.I)
 
 
 def _sent_hash(s: str) -> int:

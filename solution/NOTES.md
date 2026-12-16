@@ -48,11 +48,24 @@ Expired promotions remain in the store for conflict analysis but are ineligible
 for answers on dates after their expiry — even if the page was still present in
 the crawl. If every candidate for a request is expired, the system refuses.
 
-The same effective / expiry rules apply to **raw retrieved passages** and
-product-page paragraphs, not only structured facts. Validity dates are scoped
-to the offer or section that states them, so an expired promo does not wipe
-unrelated live copy on the same page. Historical `as_of` dates still surface an
-offer when it was in force.
+The same reference date applies to structured facts and unstructured text.
+Raw-text paths parse markdown into heading sections, then split each section
+into **claim units** (an offer/claim plus leading or trailing validity meta such
+as “Offer ended …” / “Starting …”). Each unit is scored independently on the
+reference date:
+
+- Expiry before the claim, after it, or in a following paragraph of the **same
+  section** binds to that offer; the claim and its invalidity statement are
+  dropped together when expired.
+- Multiple offers in one paragraph keep separate windows (a live `$200` offer
+  does not keep a later expired `$500` offer).
+- Validity does not cross into a later heading’s body.
+- Undated non-offer copy in another section stays answerable.
+
+Limitation: association relies on sentence/section heuristics. Unusual layouts
+(validity buried far from the claim, or dates that are not promotional wording)
+may still be ambiguous; in those cases the system should refuse rather than
+assert a current offer.
 
 ## Qualifiers and metrics
 
@@ -69,9 +82,13 @@ both.
 
 Keyword overlap alone is not treated as evidence. Finding a product page by
 title is not enough to answer a specific property, amount, condition, or
-procedure question — the passage must support that ask. Product-availability
-questions (“Do you offer …?”) may still confirm the product exists. Retrieval
-requires content coverage of the question’s terms; quantity questions require
+procedure question — the passage must name that property. Maximum and minimum
+are distinct; a published minimum does not answer a maximum question (and the
+reverse). Cosigner / guarantor / required-condition questions need an explicit
+cosigner statement (required, not required, or conditional). Product-
+availability and open descriptive questions may still confirm the product
+exists. Retrieval uses the same property checks so it cannot bypass a product-
+page refusal with a near-miss paragraph. Quantity questions require
 Dupaco-authored pages. Confident answers always include sources. Citations are
 pages that actually appear in the selected snapshot and whose quotes are
 verbatim excerpts. Canonical marketing URLs are not injected unless that page

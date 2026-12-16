@@ -141,11 +141,11 @@ def start_in(text: str) -> str | None:
 
 
 def span_valid_on(text: str, day: str) -> bool:
-    """Whether dated claims *in this span* are in force on ``day``.
+    """Whether a single claim unit (claim + its bound dates) is in force on ``day``.
 
-    Undated text is valid. Effective/expiry dates only apply to the span that
-    states them, so an expired promo sentence does not wipe unrelated copy on
-    the same page.
+    Undated text is treated as valid. Callers must pass one claim unit — not a
+    whole multi-offer paragraph — because the first date in a mixed span is not
+    authoritative for every claim.
     """
     if not text or not day:
         return True
@@ -159,6 +159,11 @@ def span_valid_on(text: str, day: str) -> bool:
 
 
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z“\"(])")
+_HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
+_OFFERISH_RE = re.compile(
+    r"\b(?:bonus|promotion|promo(?:tion)?|reward|special offer|\boffer\b)\b|\$\s?\d",
+    re.I,
+)
 
 
 def _is_validity_meta(sentence: str) -> bool:
@@ -178,34 +183,155 @@ def _is_validity_meta(sentence: str) -> bool:
     return len(words) <= 8
 
 
-def live_text(text: str, day: str) -> str | None:
-    """Return ``text`` with expired / not-yet-effective offer bundles removed.
+def _is_offerish(sentence: str) -> bool:
+    return bool(_OFFERISH_RE.search(sentence or ""))
 
-    A trailing "offer ended …" / "starting …" sentence is bound to the content
-    sentence before it so validity is scoped to that offer, not the whole page.
-    Returns None when nothing in the span is live on ``day``.
+
+def _sentences(text: str) -> list[str]:
+    flat = re.sub(r"\s*\n+\s*", " ", text or "").strip()
+    if not flat:
+        return []
+    return [s.strip() for s in _SENT_SPLIT.split(flat) if s.strip()]
+
+
+def iter_sections(markdown: str) -> list[tuple[str, str]]:
+    """Split markdown into (heading, body) sections; body keeps paragraph breaks.
+
+    Validity meta binds only within a section — an expired promo under one
+    heading does not invalidate copy under the next.
+    """
+    heading = ""
+    buf: list[str] = []
+    out: list[tuple[str, str]] = []
+
+    def flush():
+        body = "\n".join(buf).strip()
+        if heading or body:
+            out.append((heading, body))
+
+    for line in (markdown or "").splitlines():
+        m = _HEADING_RE.match(line.strip())
+        if m:
+            flush()
+            heading = strip_md(m.group(2))
+            buf = []
+        else:
+            buf.append(line)
+    flush()
+    return out or [("", markdown or "")]
+
+
+def _pure_validity_meta(sentence: str) -> bool:
+    """Validity window sentence that is not itself the promotional claim."""
+    if not _is_validity_meta(sentence):
+        return False
+    # "Offer ended 2026-08-01" is meta; "Get a $500 bonus… Offer ended …" is a claim
+    if re.search(r"\b(?:bonus|reward|get a|take out)\b|\$\s?\d", sentence, re.I):
+        return False
+    return True
+
+
+def _unit_from_claim(claim: str, meta: list[str], kind: str) -> dict:
+    lead = [m for m in meta if (start_in(m) or effective_in(m)) and not expiry_in(m)]
+    trail = [m for m in meta if m not in lead]
+    ordered = lead + [claim] + trail
+    window_src = " ".join(ordered)
+    return {
+        "kind": kind,
+        "claim": claim,
+        "text": norm_space(" ".join(ordered)),
+        "effective": effective_in(window_src) or start_in(window_src),
+        "expires": expiry_in(window_src),
+        "meta": list(meta),
+        "closed": bool(trail) or kind != "offer",
+    }
+
+
+def claim_units(text: str) -> list[dict]:
+    """Decompose text into claim units, each with its own validity window.
+
+    Leading meta ("Offer ended …") attaches to the next offerish claim; trailing
+    meta attaches to the previous one. Multiple offers in one paragraph become
+    separate units so one live window cannot validate a later expired offer.
+    """
+    sents = _sentences(text)
+    if not sents:
+        return []
+    units: list[dict] = []
+    pending_meta: list[str] = []
+    i = 0
+    while i < len(sents):
+        s = sents[i]
+        if _pure_validity_meta(s):
+            if units and units[-1].get("kind") == "offer" and not units[-1].get("closed"):
+                prev = units[-1]
+                units[-1] = _unit_from_claim(prev["claim"], prev["meta"] + [s], "offer")
+            else:
+                pending_meta.append(s)
+            i += 1
+            continue
+
+        kind = "offer" if _is_offerish(s) else "plain"
+        meta = list(pending_meta)
+        pending_meta = []
+        j = i + 1
+        while j < len(sents) and _pure_validity_meta(sents[j]):
+            meta.append(sents[j])
+            j += 1
+        units.append(_unit_from_claim(s, meta, kind))
+        i = j
+    return units
+
+
+def unit_valid_on(unit: dict, day: str) -> bool:
+    if not day:
+        return True
+    if unit.get("effective") and unit["effective"] > day:
+        return False
+    if unit.get("expires") and unit["expires"] < day:
+        return False
+    return True
+
+
+def live_text(text: str, day: str) -> str | None:
+    """Return only claim units that are in force on ``day``.
+
+    Each offer/claim is evaluated with its own bound validity window. An expired
+    offer and the statement that invalidates it are dropped together. Undated
+    non-offer copy stays. Returns None when nothing remains live.
     """
     if not text:
         return None
-    if span_valid_on(text, day):
-        return text
-    sents = [s.strip() for s in _SENT_SPLIT.split(text) if s.strip()]
-    if len(sents) <= 1:
-        return None
-    bundles: list[str] = []
-    i = 0
-    while i < len(sents):
-        bundle = [sents[i]]
-        j = i + 1
-        while j < len(sents) and _is_validity_meta(sents[j]):
-            bundle.append(sents[j])
-            j += 1
-        bundles.append(" ".join(bundle))
-        i = j
-    kept = [b for b in bundles if span_valid_on(b, day)]
+    units = claim_units(text)
+    if not units:
+        return text if span_valid_on(text, day) else None
+    kept = [u["text"] for u in units if unit_valid_on(u, day)]
     if not kept:
         return None
     return norm_space(" ".join(kept))
+
+
+def live_sections(markdown: str, day: str) -> list[tuple[str, str]]:
+    """Live text per markdown section on ``day``; skips fully expired sections."""
+    out = []
+    for heading, body in iter_sections(markdown):
+        if not body.strip():
+            continue
+        live = live_text(body, day)
+        if live:
+            out.append((heading, live))
+    return out
+
+
+def section_containing(markdown: str, needle: str) -> tuple[str, str] | None:
+    """Return (heading, body) of the section that contains ``needle`` text."""
+    if not needle:
+        return None
+    key = norm_space(strip_md(needle))[:80]
+    for heading, body in iter_sections(markdown):
+        if key and key in norm_space(strip_md(body)):
+            return heading, body
+    return None
 
 
 # --------------------------------------------------------------------------

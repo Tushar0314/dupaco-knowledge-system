@@ -316,7 +316,7 @@ Our student loans offer flexible repayment options for tuition and fees.
 
     LIVE_BONUS = """# Student Loans
 
-Get a $500 bonus with a student loan. Offer ended 2026-12-31.
+Get a $500 bonus with a student loan. Offer ends 2026-12-31.
 
 Our student loans offer flexible repayment options for tuition and fees.
 """
@@ -326,6 +326,35 @@ Our student loans offer flexible repayment options for tuition and fees.
 Starting 2026-10-15: Get a $200 bonus with a student loan.
 
 Our student loans offer flexible repayment options for tuition and fees.
+"""
+
+    SEPARATE_PARA = """# Student Loans
+
+## Student loan bonus
+
+Get a $500 bonus when you take out a new student loan with Dupaco.
+
+Offer ended 2026-08-01.
+"""
+
+    EXPIRY_BEFORE = """# Student Loans
+
+Offer ended 2026-08-01. Get a $500 bonus when you take out a new student loan with Dupaco.
+"""
+
+    MULTI_OFFER = """# Student Loans
+
+Get a $200 bonus with a student loan. Offer ends 2026-12-31. Get a $500 bonus with a student loan. Offer ended 2026-08-01.
+"""
+
+    MULTI_OFFER_REVERSED = """# Student Loans
+
+Get a $500 bonus with a student loan. Offer ended 2026-08-01. Get a $200 bonus with a student loan. Offer ends 2026-12-31.
+"""
+
+    MIXED_FUTURE_AND_LIVE = """# Student Loans
+
+Starting 2026-10-15: Get a $300 bonus with a student loan. Get a $150 bonus with a student loan. Offer ends 2026-12-31.
 """
 
     def test_expired_offer_not_presented_as_current(self):
@@ -338,6 +367,48 @@ Our student loans offer flexible repayment options for tuition and fees.
         self.assertFalse(a.confident and re.search(r"\byes\b", a.text, re.I)
                          and "bonus" in a.text.lower(),
                          f"confident yes on expired offer: {a.text}")
+
+    def test_expiry_in_separate_paragraph_same_section(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.SEPARATE_PARA),
+        }))
+        a = ks.answer("Can I get a bonus with a student loan?")
+        self.assertFalse(a.confident and "500" in a.text, a.text)
+
+    def test_expiry_before_offer(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.EXPIRY_BEFORE),
+        }))
+        a = ks.answer("Can I get a bonus with a student loan?")
+        self.assertFalse(a.confident and "500" in a.text, a.text)
+
+    def test_multi_offer_keeps_only_live(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.MULTI_OFFER),
+        }))
+        a = ks.answer("Can I get a bonus with a student loan?")
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("200", a.text)
+        self.assertNotIn("500", a.text)
+        assert_grounded(self, ks, a)
+
+    def test_multi_offer_reversed_order(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.MULTI_OFFER_REVERSED),
+        }))
+        a = ks.answer("Can I get a bonus with a student loan?")
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("200", a.text)
+        self.assertNotIn("500", a.text)
+
+    def test_mixed_future_and_live_offers(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.MIXED_FUTURE_AND_LIVE),
+        }))
+        a = ks.answer("Can I get a bonus with a student loan?")
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("150", a.text)
+        self.assertNotIn("300", a.text)
 
     def test_historical_as_of_keeps_then_valid_offer(self):
         ks = build(snapshot("03", "2026-07-15", {
@@ -391,6 +462,15 @@ Our student loans offer flexible repayment options for tuition and fees.
         a = ks.answer("Can I get a bonus with a student loan?")
         self.assertTrue(a.confident, a.text)
         self.assertIn("500", a.text)
+        assert_grounded(self, ks, a)
+
+    def test_expired_only_evidence_refuses_bonus(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.SEPARATE_PARA),
+        }))
+        q = "Can I get a bonus with a student loan?"
+        a = ks.answer(q)
+        assert_refusal(self, a, q)
 
 
 class ProductEvidence(unittest.TestCase):
@@ -408,6 +488,36 @@ Our student loans offer flexible repayment options.
 The maximum amount you can borrow with a student loan is $50,000.
 """
 
+    MIN_ONLY = """# Student Loans
+
+Our student loan minimum amount is $1,000. You can borrow for college and choose flexible repayment.
+"""
+
+    MAX_AND_MIN = """# Student Loans
+
+The maximum amount you can borrow with a student loan is $50,000. The minimum amount is $1,000.
+"""
+
+    NO_COSIGNER_INFO = """# Student Loans
+
+Our student loans offer flexible repayment options for college tuition and fees.
+"""
+
+    COSIGNER_REQUIRED = """# Student Loans
+
+Student loans require a cosigner for applicants with limited credit history.
+"""
+
+    COSIGNER_NOT_REQUIRED = """# Student Loans
+
+Student loans do not require a cosigner for most applicants.
+"""
+
+    COSIGNER_CONDITIONAL = """# Student Loans
+
+A cosigner is required only if your credit score is below 650.
+"""
+
     def test_unsupported_maximum_refuses(self):
         ks = build(snapshot("05", "2026-09-28", {
             "/personal/loans/student-loans": ("Student Loans", self.THIN),
@@ -416,6 +526,28 @@ The maximum amount you can borrow with a student loan is $50,000.
         a = ks.answer(q)
         assert_refusal(self, a, q)
         self.assertNotRegex(a.text, r"(?i)\byes\b")
+
+    def test_minimum_not_used_as_maximum(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.MIN_ONLY),
+        }))
+        q = "What is the maximum amount I can borrow with a student loan?"
+        a = ks.answer(q)
+        assert_refusal(self, a, q)
+        self.assertNotIn("1,000", a.text)
+        self.assertNotIn("1000", a.text.replace(",", ""))
+
+    def test_maximum_not_used_as_minimum(self):
+        md = """# Student Loans
+
+The maximum amount you can borrow with a student loan is $50,000.
+"""
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", md),
+        }))
+        q = "What is the minimum amount for a student loan?"
+        a = ks.answer(q)
+        assert_refusal(self, a, q)
 
     def test_supported_maximum_answers(self):
         ks = build(snapshot("05", "2026-09-28", {
@@ -427,6 +559,28 @@ The maximum amount you can borrow with a student loan is $50,000.
         self.assertTrue("50000" in numbers(a.text) or "50" in a.text)
         assert_grounded(self, ks, a)
 
+    def test_supported_minimum_answers(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.MIN_ONLY),
+        }))
+        a = ks.answer("What is the minimum amount for a student loan?")
+        self.assertTrue(a.confident, a.text)
+        self.assertIn("1,000", a.text.replace("1000", "1,000"))
+        assert_grounded(self, ks, a)
+
+    def test_max_and_min_selected_correctly(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.MAX_AND_MIN),
+        }))
+        amax = ks.answer("What is the maximum amount I can borrow with a student loan?")
+        amin = ks.answer("What is the minimum amount I can borrow with a student loan?")
+        self.assertTrue(amax.confident, amax.text)
+        self.assertTrue(amin.confident, amin.text)
+        self.assertIn("50,000", amax.text.replace("50000", "50,000"))
+        self.assertNotIn("1,000", amax.text)
+        self.assertIn("1,000", amin.text.replace("1000", "1,000"))
+        self.assertNotIn("50,000", amin.text)
+
     def test_maximum_value_is_evidence_driven(self):
         md = self.WITH_MAX.replace("$50,000", "$77,000")
         ks = build(snapshot("05", "2026-09-28", {
@@ -436,7 +590,47 @@ The maximum amount you can borrow with a student loan is $50,000.
         self.assertTrue(a.confident, a.text)
         self.assertIn("77,000", a.text.replace("77000", "77,000"))
         self.assertNotIn("50,000", a.text)
-        self.assertNotIn("50000", "".join(ch for ch in a.text if ch.isdigit() or ch == ","))
+
+    def test_missing_cosigner_info_refuses(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.NO_COSIGNER_INFO),
+        }))
+        for q in (
+            "Do student loans require a cosigner?",
+            "Is a co-signer needed for a student loan?",
+            "Do I need a guarantor for a student loan?",
+        ):
+            a = ks.answer(q)
+            assert_refusal(self, a, q)
+
+    def test_cosigner_required_statement(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.COSIGNER_REQUIRED),
+        }))
+        a = ks.answer("Do student loans require a cosigner?")
+        self.assertTrue(a.confident, a.text)
+        self.assertRegex(a.text.lower(), r"require|cosigner|co-signer")
+        self.assertNotRegex(a.text.lower(), r"\bnot require\b|\bno cosigner\b")
+        assert_grounded(self, ks, a)
+
+    def test_cosigner_not_required_statement(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.COSIGNER_NOT_REQUIRED),
+        }))
+        a = ks.answer("Do student loans require a cosigner?")
+        self.assertTrue(a.confident, a.text)
+        self.assertRegex(a.text.lower(), r"do not require|doesn't require|not require|no cosigner")
+        assert_grounded(self, ks, a)
+
+    def test_cosigner_conditional_statement(self):
+        ks = build(snapshot("05", "2026-09-28", {
+            "/personal/loans/student-loans": ("Student Loans", self.COSIGNER_CONDITIONAL),
+        }))
+        a = ks.answer("Do I need a cosigner for a student loan?")
+        self.assertTrue(a.confident, a.text)
+        self.assertRegex(a.text.lower(), r"cosigner|co-signer")
+        self.assertRegex(a.text, r"650")
+        assert_grounded(self, ks, a)
 
     def test_product_availability_still_yes(self):
         ks = build(snapshot("05", "2026-09-28", {

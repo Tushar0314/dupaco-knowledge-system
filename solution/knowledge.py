@@ -9,7 +9,14 @@ from urllib.parse import urlparse
 
 import answers_rates as rates
 from conflicts import build_conflicts
-from extract import extract_page_facts, live_text, make_page, normalize_url
+from extract import (
+    extract_page_facts,
+    live_sections,
+    live_text,
+    make_page,
+    normalize_url,
+    section_containing,
+)
 from models import Answer, Fact, PageRec, Source
 from questions import Query, parse_question
 from resolve import pick, pick_statement, value_key
@@ -246,10 +253,12 @@ class TemporalKnowledge:
         parts, srcs = [], []
         if hits:
             for h in hits:
-                live = live_text(h.passage.text, v.ref)
+                page = v.pages[h.passage.page]
+                sec = section_containing(page.markdown, h.passage.text)
+                raw = sec[1] if sec else h.passage.text
+                live = live_text(raw, v.ref)
                 if not live:
                     continue
-                page = v.pages[h.passage.page]
                 body = _section_after(page.markdown, h.passage.text) or live
                 live_body = live_text(body, v.ref) or live
                 parts.append(live_body)
@@ -370,17 +379,16 @@ class TemporalKnowledge:
         if best is None:
             return None
         title = best.title.split("|")[0].strip()
-        # Content terms beyond the product name
         terms = [t for t in query_terms(q.stems) if t not in want]
+        props = requested_properties(q)
+        # Section-aware live copy: keep offer+expiry together within a heading
         paras = []
-        for b in re.split(r"\n\s*\n", best.markdown):
-            if b.lstrip().startswith(("|", "!", "#")):
-                continue
-            raw = strip_md(b)
-            if len(raw) <= 40:
-                continue
-            live = live_text(raw, v.ref)
-            if live:
+        for _heading, live in live_sections(best.markdown, v.ref):
+            for chunk in re.split(r"(?<=[.!?])\s+(?=[A-Z“\"(])", live):
+                chunk = chunk.strip()
+                if len(chunk) > 40:
+                    paras.append(chunk)
+            if len(live) > 40 and live not in paras:
                 paras.append(live)
 
         def coverage(s: str) -> int:
@@ -388,19 +396,37 @@ class TemporalKnowledge:
             return sum(1 for t in terms if t in st)
 
         # Specific property / amount / condition / procedure: title match is not enough
-        if _asks_specific_property(q):
-            if terms:
+        if props or _asks_specific_property(q):
+            scored = list(paras)
+            if props:
+                scored = [p for p in scored if passage_supports_properties(p, props)]
+                # Prefer the tightest sentence that states the property (max ≠ min)
+                tight = []
+                for p in scored:
+                    sliced = _property_slice(p, props)
+                    if sliced:
+                        tight.append(sliced)
+                scored = tight or scored
+            elif terms:
                 need = len(terms) if len(terms) <= 2 else max(2, (len(terms) + 1) // 2)
-                scored = [p for p in paras if coverage(p) >= need]
-            else:
-                # Quantity ask whose stems overlapped the product name — need a numeric passage
-                scored = [p for p in paras if re.search(r"\d", p)] if q.quantity else []
-            if q.quantity:
+                scored = [p for p in scored if coverage(p) >= need]
+            if q.quantity or any(p in ("maximum", "minimum", "bonus") for p in props):
                 scored = [p for p in scored if re.search(r"\d", p)]
-            scored.sort(key=lambda s: (-coverage(s), -len(s)))
+            scored.sort(key=lambda s: (
+                -sum(1 for p in props if passage_supports_properties(s, [p])),
+                -coverage(s),
+                len(s),  # prefer the tightest supporting sentence
+            ))
             if not scored:
                 return None  # fall through to retrieval / refusal
-            detail = best_sentences(scored[0], terms)
+            detail = best_sentences(scored[0], terms + list(props))
+            if props:
+                detail = _property_slice(detail, props) or detail
+            if props and not passage_supports_properties(detail, props):
+                return None
+            # Bonus asks with no live bonus claim must not invent availability
+            if "bonus" in props and not re.search(r"\bbonus\b", detail, re.I):
+                return None
             return self._make(
                 detail,
                 extra_sources=[Source(best.url, best.snapshot_id, detail)],
@@ -431,45 +457,55 @@ class TemporalKnowledge:
         terms = query_terms(q.stems)
         if not terms:
             return None
-        if q.quantity:
-            # a figure about Dupaco has to come from Dupaco's pages or releases, not blog
-            # articles quoting industry statistics
+        props = requested_properties(q)
+        if q.quantity or props:
+            # a figure / specific property about Dupaco has to come from Dupaco pages
             min_authority = max(min_authority, 3)
         hits = search(v.index, v.pages, terms, len(v.pages))[:300]
-        # Attach temporally live text; expired / not-yet-effective offers are dropped
+        # Validity is section-aware (so a following "Offer ended" can veto a hit),
+        # but the answer quote stays on the focused passage — not the whole article
+        # chrome (newsroom tag links, hero image markdown, etc.).
         live_hits: list[tuple] = []
         for h in hits:
-            if not passes_strict(h, terms, q.quantity):
+            if not passes_strict(h, terms, q.quantity or bool(props)):
                 continue
             page = v.pages[h.passage.page]
             if page.authority < min_authority:
                 continue
-            live = live_text(h.passage.text, v.ref)
+            live = _live_passage_for_answer(h.passage.text, page.markdown, v.ref)
             if not live:
                 continue
+            if props:
+                live = _property_slice(live, props)
+                if not live:
+                    continue
             if need_money and not re.search(r"\$\s?\d", live):
                 continue
             live_hits.append((h, live))
-        # page-specific text on a page about the topic beats repeated boilerplate;
-        # otherwise boilerplate (e.g. the "About Dupaco" footer) competes normally
         on_topic = [(h, live) for h, live in live_hits
                     if not v.index.is_boilerplate(h.passage)
                     and any(t in h.passage.ctx for t in terms)]
         ok = on_topic or live_hits
         if not ok:
             return None
+        # Specific-property questions: do not answer from lexical near-misses
+        if props:
+            ok = [(h, live) for h, live in ok if passage_supports_properties(live, props)]
+            if not ok:
+                return None
         def rank(item):
-            h, _ = item
+            h, live = item
             page = v.pages[h.passage.page]
-            return (round(h.coverage, 2), page.authority >= 3, page.published or "", page.authority, h.score)
+            prop_hit = sum(1 for p in props if passage_supports_properties(live, [p]))
+            return (prop_hit, round(h.coverage, 2), page.authority >= 3, page.published or "", page.authority, h.score)
         ok.sort(key=rank, reverse=True)
         h, live = ok[0]
         page = v.pages[h.passage.page]
-        text = best_sentences(live, terms)
+        text = best_sentences(live, terms + list(props))
+        if props and not passage_supports_properties(text, props):
+            return None
         sources = [Source(page.url, page.snapshot_id, text)]
-        if q.quantity:
-            # a recurring release (same headline, different dates) is a time series:
-            # report the earlier figure with its date instead of silently picking one
+        if q.quantity and not props:
             title = set(content_stems(page.title))
             for o, olive in ok[1:]:
                 op = v.pages[o.passage.page]
@@ -510,25 +546,124 @@ class TemporalKnowledge:
 
 # ---------------------------------------------------------------------- utilities
 
+# Requested product properties and the evidence language that supports them.
+# Asking for one must not be satisfied by a near-miss (e.g. maximum ≠ minimum).
+_PROPERTY_ASK: list[tuple[str, str]] = [
+    ("maximum", r"\b(?:maximum|max(?:imum)?(?:\s+amount)?|most (?:i|you|we) can borrow|"
+                r"borrow(?:ing)? (?:limit|cap|ceiling)|up to\b|loan limit)\b"),
+    ("minimum", r"\b(?:minimum|min(?:imum)?(?:\s+amount)?|least (?:i|you|we) can borrow|"
+                r"as little as|starting at)\b"),
+    ("cosigner", r"\b(?:co-?signers?|co-?sign(?:ing)?|guarantors?)\b"),
+    ("bonus", r"\b(?:bonus|promotional offer|promo(?:tion)?s?|reward)\b"),
+    ("origination", r"\b(?:origination(?:\s+fees?)?)\b"),
+]
+_PROPERTY_EVIDENCE: dict[str, str] = {
+    "maximum": r"\b(?:maximum|max(?:\.|imum)?|most you can|up to|not (?:to )?exceed|"
+               r"loan limit|borrowing limit|cap(?:ped)? at)\b",
+    "minimum": r"\b(?:minimum|min(?:\.|imum)?|as little as|least you can|start(?:ing)? at|"
+               r"at least)\b",
+    "cosigner": r"\b(?:co-?signers?|co-?sign(?:ing)?|guarantors?)\b",
+    "bonus": r"\b(?:bonus|promotional|promo(?:tion)?|reward)\b",
+    "origination": r"\b(?:origination(?:\s+fees?)?)\b",
+}
+
+
+def requested_properties(q: Query) -> list[str]:
+    """Named properties the question is asking about (order preserved, unique)."""
+    found = []
+    for name, rx in _PROPERTY_ASK:
+        if re.search(rx, q.text, re.I):
+            found.append(name)
+    return found
+
+
+def passage_supports_properties(text: str, props: list[str]) -> bool:
+    """True when ``text`` evidences every requested property (not a near-miss)."""
+    if not props:
+        return True
+    low = text or ""
+    for prop in props:
+        rx = _PROPERTY_EVIDENCE.get(prop)
+        if not rx or not re.search(rx, low, re.I):
+            return False
+        # maximum asked: a sentence that only states a minimum is not enough
+        if prop == "maximum" and re.search(_PROPERTY_EVIDENCE["minimum"], low, re.I):
+            if not re.search(_PROPERTY_EVIDENCE["maximum"], low, re.I):
+                return False
+        if prop == "minimum" and re.search(_PROPERTY_EVIDENCE["maximum"], low, re.I):
+            if not re.search(_PROPERTY_EVIDENCE["minimum"], low, re.I):
+                return False
+    return True
+
+
+def _property_slice(text: str, props: list[str]) -> str | None:
+    """Keep sentences that support the requested properties; drop near-misses."""
+    if not text:
+        return None
+    sents = [s.strip() for s in re.split(r"(?<=[.!?])\s+(?=[A-Z“\"(])", text) if s.strip()]
+    if len(sents) <= 1:
+        return text if passage_supports_properties(text, props) else None
+    kept = [s for s in sents if passage_supports_properties(s, props)]
+    if not kept:
+        # Allow a short multi-sentence answer where property+value span two sents
+        if passage_supports_properties(text, props):
+            return text
+        return None
+    return norm_space(" ".join(kept))
+
+
 def _asks_specific_property(q: Query) -> bool:
     """True when the member asks for a concrete property, amount, condition, or process.
 
     Product identification alone must not answer these; a supporting passage is required.
     Open availability / description questions return False so a product page can still help.
     """
+    if requested_properties(q):
+        return True
     if q.quantity or q.procedural:
         return True
     return bool(re.search(
-        r"\b(?:bonus|promotion|promo|reward|limit|maximum|minimum|cap|ceiling|"
-        r"origination|documents?|requirements?|"
+        r"\b(?:limit|cap|ceiling|documents?|requirements?|eligib|qualif|"
+        r"require|required|needed|necessary|"
         r"how (?:much|many|long)|what(?:'s| is) the (?:max|min|limit|amount|rate|apr|apy|fee|bonus))\b",
         q.text,
         re.I,
     ))
 
 
+def _live_passage_for_answer(passage_text: str, page_markdown: str, day: str) -> str | None:
+    """Filter a retrieved passage by section-scoped validity; keep passage wording.
+
+    The section body is consulted only to decide whether claims are still in force
+    (e.g. expiry in a following paragraph). Returning the whole section as the
+    answer would pull in unrelated page chrome.
+    """
+    passage_live = live_text(passage_text, day)
+    sec = section_containing(page_markdown, passage_text)
+    if not sec:
+        return passage_live
+    section_live = live_text(sec[1], day)
+    if section_live is None:
+        return None
+    if not passage_live:
+        return None
+    # Drop offer claims the section-level window invalidated
+    from extract import claim_units
+    for u in claim_units(passage_text):
+        if u.get("kind") != "offer":
+            continue
+        claim = (u.get("claim") or "")[:48]
+        if claim and claim not in section_live and not any(
+            claim[:24] in part for part in section_live.split(".")
+        ):
+            return None
+    return passage_live
+
+
 def _asks_product_availability(q: Query) -> bool:
     """True for questions that ask whether Dupaco offers a product at all."""
+    if requested_properties(q):
+        return False
     return bool(re.search(
         r"\b(?:do you offer|does (?:\w+\s+){0,2}offer|do you have|does (?:\w+\s+){0,2}have|"
         r"are there|is there(?:\s+a|\s+an)?|can i (?:get|open|apply for)\b)",
